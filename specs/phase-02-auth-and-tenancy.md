@@ -2,7 +2,7 @@
 
 ## Status
 
-NOT STARTED
+COMPLETED
 
 ## Objective
 
@@ -238,15 +238,15 @@ is NOT sufficient evidence of authorisation.
 
 # 7. Definition of Done
 
-- [ ] authentication works
-- [ ] logout works
-- [ ] password hashing works
-- [ ] roles work server-side
-- [ ] institution isolation works server-side
-- [ ] direct API access tests pass
-- [ ] cross-institution access tests pass
-- [ ] session invalidation works
-- [ ] automated security tests exist
+- [x] authentication works
+- [x] logout works
+- [x] password hashing works
+- [x] roles work server-side
+- [x] institution isolation works server-side
+- [x] direct API access tests pass
+- [x] cross-institution access tests pass
+- [x] session invalidation works
+- [x] automated security tests exist
 
 ---
 

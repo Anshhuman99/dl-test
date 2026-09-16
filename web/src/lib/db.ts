@@ -157,3 +157,20 @@ export async function closeDatabasePool(): Promise<void> {
     globalThis.__diTestPgPool = undefined;
   }
 }
+
+/**
+ * Executes a parameterized SQL query against the database pool.
+ */
+export async function query<T = Record<string, unknown>>(
+  text: string,
+  params?: unknown[],
+  poolOverride?: Pool
+): Promise<{ rows: T[]; rowCount: number | null }> {
+  const pool = poolOverride || getDatabasePool();
+  const res = await pool.query(text, params);
+  return {
+    rows: res.rows as T[],
+    rowCount: res.rowCount,
+  };
+}
+

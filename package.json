@@ -11,7 +11,8 @@
     "build": "npm --prefix web run build",
     "start": "npm --prefix web run start",
     "lint": "npm --prefix web run lint",
-    "test": "npm --prefix web test"
+    "test": "npm --prefix web test",
+    "db:seed": "npm --prefix web run db:seed"
   },
   "engines": {
     "node": ">=20.0.0"
