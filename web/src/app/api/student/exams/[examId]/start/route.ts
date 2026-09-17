@@ -12,10 +12,15 @@ export async function POST(
   const { examId } = await props.params;
 
   try {
+    const forwardedFor = request.headers.get('x-forwarded-for');
+    const realIp = request.headers.get('x-real-ip');
+    const clientIp = (forwardedFor ? forwardedFor.split(',')[0].trim() : null) || realIp || '127.0.0.1';
+
     const attempt = await startOrResumeAttempt(
       examId,
       authCheck.auth.user.institutionId,
-      authCheck.auth.user.id
+      authCheck.auth.user.id,
+      clientIp
     );
     return NextResponse.json({ attempt }, { status: 200 });
   } catch (err: unknown) {

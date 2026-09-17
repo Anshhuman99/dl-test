@@ -38,9 +38,30 @@ export default async function TeacherExamSubmissionsPage(props: {
                 Evaluation results and submission logs. Total Exam Marks: {totalMarks}
               </p>
             </div>
-            <Link href="/dashboard/teacher/exams" className={buttonClass}>
-              All Examinations
-            </Link>
+            <div className="flex items-center gap-3">
+              <Link
+                href={`/dashboard/teacher/exams/${examId}/proctor`}
+                className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition"
+              >
+                🖥️ Live Proctor Monitor
+              </Link>
+              <a
+                href={`/api/teacher/exams/${examId}/export`}
+                download
+                className="rounded-lg bg-neutral-800 px-3.5 py-2 text-xs font-semibold text-neutral-200 hover:bg-neutral-700 transition"
+              >
+                📥 Export CSV
+              </a>
+              <Link
+                href={`/dashboard/teacher/exams/${examId}/analytics`}
+                className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition"
+              >
+                📊 Analytics & Psychometrics
+              </Link>
+              <Link href="/dashboard/teacher/exams" className={buttonClass}>
+                All Examinations
+              </Link>
+            </div>
           </div>
         </div>
 

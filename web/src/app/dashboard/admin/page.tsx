@@ -2,6 +2,8 @@ import { requireServerRole } from '@/lib/auth-server';
 import { getDatabasePool } from '@/lib/db';
 import { DashboardHeader } from '@/components/DashboardHeader';
 import { AdminUserManagement } from './AdminUserManagement';
+import { PilotReadinessWidget } from '@/components/admin/PilotReadinessWidget';
+import { getPilotReadinessReport } from '@/lib/pilot-service';
 import { SafeUser, Role } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
@@ -33,6 +35,8 @@ export default async function AdminDashboardPage() {
   const studentsCount = initialUsers.filter((u) => u.role === 'STUDENT').length;
   const adminsCount = initialUsers.filter((u) => u.role === 'ADMIN').length;
 
+  const readinessReport = await getPilotReadinessReport();
+
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 flex flex-col font-sans">
       <DashboardHeader user={auth.user} institution={auth.institution} />
@@ -51,6 +55,9 @@ export default async function AdminDashboardPage() {
             ADMIN Privilege
           </span>
         </div>
+
+        {/* Pilot Readiness Diagnostic Widget */}
+        <PilotReadinessWidget initialReport={readinessReport} />
 
         {/* Tenant Summary Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

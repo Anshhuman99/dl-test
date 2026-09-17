@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import type { AttemptDetail, OptionLabel, StudentSavedAnswer } from '@/lib/exam-types';
+import type { AttemptDetail, OptionLabel, StudentSavedAnswer, SecurityEventType } from '@/lib/exam-types';
 import { Confirmation } from '../exams/AuthoringControls';
 
 export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetail }) {
@@ -15,9 +15,114 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
   const [savingAnswer, setSavingAnswer] = useState(false);
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [error, setError] = useState('');
+  const [securityWarning, setSecurityWarning] = useState<string | null>(null);
+  const [integrityScore, setIntegrityScore] = useState<number>(100);
+  const lastBlurRef = useRef<number>(0);
 
   const questions = attempt.questions;
   const currentQ = questions[currentIdx];
+
+  // Report security event to server
+  const reportSecurityEvent = useCallback(
+    async (eventType: SecurityEventType, details: Record<string, unknown> = {}) => {
+      try {
+        const res = await fetch(`/api/student/attempts/${attempt.id}/security-events`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ eventType, details }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.integrityScore !== undefined) {
+            setIntegrityScore(data.integrityScore);
+          }
+          if (eventType !== 'HEARTBEAT') {
+            setSecurityWarning(
+              `Security Incident Logged: ${eventType.replace(/_/g, ' ')}. Integrity Score: ${data.integrityScore}%.`
+            );
+          }
+        }
+      } catch {
+        // Suppress client network errors during security reporting
+      }
+    },
+    [attempt.id]
+  );
+
+  // Setup security listeners
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        const now = Date.now();
+        if (now - lastBlurRef.current > 3000) {
+          lastBlurRef.current = now;
+          reportSecurityEvent('TAB_BLUR', { reason: 'visibility_hidden' });
+        }
+      }
+    };
+
+    const handleBlur = () => {
+      const now = Date.now();
+      if (now - lastBlurRef.current > 3000) {
+        lastBlurRef.current = now;
+        reportSecurityEvent('TAB_BLUR', { reason: 'window_blur' });
+      }
+    };
+
+    const handleFullscreen = () => {
+      if (!document.fullscreenElement) {
+        reportSecurityEvent('FULLSCREEN_EXIT');
+      }
+    };
+
+    const handleCopy = (e: ClipboardEvent) => {
+      e.preventDefault();
+      reportSecurityEvent('CLIPBOARD_COPY');
+    };
+
+    const handlePaste = (e: ClipboardEvent) => {
+      e.preventDefault();
+      reportSecurityEvent('CLIPBOARD_PASTE');
+    };
+
+    const handleContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      reportSecurityEvent('CONTEXT_MENU');
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'F12' ||
+        (e.ctrlKey && e.shiftKey && (e.key === 'I' || e.key === 'J' || e.key === 'C'))
+      ) {
+        e.preventDefault();
+        reportSecurityEvent('RESTRICTED_KEY', { key: e.key });
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('fullscreenchange', handleFullscreen);
+    document.addEventListener('copy', handleCopy);
+    document.addEventListener('paste', handlePaste);
+    document.addEventListener('contextmenu', handleContextMenu);
+    window.addEventListener('keydown', handleKeyDown);
+
+    const heartbeatInterval = setInterval(() => {
+      reportSecurityEvent('HEARTBEAT', { focused: document.hasFocus() });
+    }, 30000);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleBlur);
+      document.removeEventListener('fullscreenchange', handleFullscreen);
+      document.removeEventListener('copy', handleCopy);
+      document.removeEventListener('paste', handlePaste);
+      document.removeEventListener('contextmenu', handleContextMenu);
+      window.removeEventListener('keydown', handleKeyDown);
+      clearInterval(heartbeatInterval);
+    };
+  }, [reportSecurityEvent]);
 
   // Auto-submit when time expires
   const handleAutoSubmit = useCallback(async () => {
@@ -237,6 +342,22 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
               </span>
             </div>
 
+            {/* Integrity Score Badge */}
+            <div className="hidden sm:flex items-center gap-1.5 rounded-lg bg-neutral-950 border border-neutral-800 px-3 py-1.5 text-xs">
+              <span className="text-neutral-400">Integrity:</span>
+              <span
+                className={`font-mono font-bold ${
+                  integrityScore >= 80
+                    ? 'text-emerald-400'
+                    : integrityScore >= 50
+                    ? 'text-amber-400'
+                    : 'text-rose-400 animate-pulse'
+                }`}
+              >
+                {integrityScore}%
+              </span>
+            </div>
+
             <button
               type="button"
               className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-500 transition shadow cursor-pointer"
@@ -248,6 +369,23 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
           </div>
         </div>
       </header>
+
+      {/* Security Incident Warning Banner */}
+      {securityWarning && (
+        <div className="bg-rose-950/90 border-b border-rose-800 px-6 py-2.5 text-xs font-semibold text-rose-200 flex items-center justify-between z-10 sticky top-14">
+          <div className="flex items-center gap-2">
+            <span className="text-base">⚠️</span>
+            <span>{securityWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSecurityWarning(null)}
+            className="text-rose-300 hover:text-white px-2 py-0.5 rounded border border-rose-800 bg-rose-900/50"
+          >
+            Acknowledge
+          </button>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <div className="flex-1 max-w-7xl w-full mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">

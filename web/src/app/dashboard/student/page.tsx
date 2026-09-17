@@ -24,9 +24,17 @@ export default async function StudentDashboardPage() {
               Registered Candidate at <span className="text-neutral-200">{auth.institution.name}</span>
             </p>
           </div>
-          <span className="px-3 py-1 rounded-full text-xs font-semibold bg-emerald-950/80 text-emerald-300 border border-emerald-800/80 self-start sm:self-auto">
-            STUDENT Role
-          </span>
+          <div className="flex items-center gap-3">
+            <a
+              href="/dashboard/student/results"
+              className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 transition"
+            >
+              📊 My Results History
+            </a>
+            <span className="px-3 py-1 rounded-full text-xs font-semibold bg-emerald-950/80 text-emerald-300 border border-emerald-800/80 self-start sm:self-auto">
+              STUDENT Role
+            </span>
+          </div>
         </div>
 
         {/* Scheduled Examinations List (Phases 04 & 05) */}

@@ -14,8 +14,16 @@ import type {
   TeacherSubmissionSummary,
   StudentSavedAnswer,
   OptionLabel,
+  ExamAnalyticsSummary,
+  QuestionItemAnalysis,
+  ScoreDistributionBin,
+  SubjectPerformance,
+  StudentExamHistoryItem,
+  StudentAttemptReview,
+  StudentReviewQuestion,
 } from './exam-types';
 import { validateExamInput, validateQuestionInput, validatePublish } from './exam-validation';
+import { validateExamLanIp } from './pilot-service';
 
 export class ServiceError extends Error {
   constructor(message: string, public status: number = 400) {
@@ -704,7 +712,8 @@ export async function getStudentExamOverview(
 export async function startOrResumeAttempt(
   examId: string,
   institutionId: string,
-  studentId: string
+  studentId: string,
+  clientIp?: string
 ): Promise<AttemptDetail> {
   const pool = getDatabasePool();
 
@@ -723,6 +732,32 @@ export async function startOrResumeAttempt(
   }
 
   const exam = examRes.rows[0];
+
+  // Validate LAN restrictions if configured
+  if (exam.allowed_ip_range && exam.allowed_ip_range.trim().length > 0) {
+    await validateExamLanIp(examId, institutionId, clientIp || '');
+  } else if (clientIp) {
+    await validateExamLanIp(examId, institutionId, clientIp);
+  }
+
+  // Look up allocated or IP-matching workstation
+  let workstationId: string | null = null;
+  const allocRes = await pool.query(
+    `SELECT workstation_id FROM exam_allocations WHERE exam_id = $1 AND student_id = $2 AND institution_id = $3`,
+    [examId, studentId, institutionId]
+  );
+  if (allocRes.rows.length > 0 && allocRes.rows[0].workstation_id) {
+    workstationId = allocRes.rows[0].workstation_id;
+  } else if (clientIp) {
+    const wsRes = await pool.query(
+      `SELECT id FROM lab_workstations WHERE institution_id = $1 AND ip_address = $2`,
+      [institutionId, clientIp]
+    );
+    if (wsRes.rows.length > 0) {
+      workstationId = wsRes.rows[0].id;
+    }
+  }
+
   const now = new Date();
 
   // 2. Schedule window check
@@ -750,6 +785,13 @@ export async function startOrResumeAttempt(
     const existing = existingAttemptRes.rows[0];
     attemptId = existing.id;
 
+    if (clientIp) {
+      await pool.query(
+        `UPDATE exam_attempts SET client_ip = $1, workstation_id = COALESCE(workstation_id, $2) WHERE id = $3`,
+        [clientIp, workstationId, attemptId]
+      );
+    }
+
     // Check if expired while in-progress
     if (existing.status === 'IN_PROGRESS' && new Date(existing.expires_at) < now) {
       // Auto-submit expired attempt
@@ -771,11 +813,11 @@ export async function startOrResumeAttempt(
     const insertAttempt = await pool.query(
       `
       INSERT INTO exam_attempts (
-        institution_id, exam_id, student_id, status, started_at, expires_at, total_marks
-      ) VALUES ($1, $2, $3, 'IN_PROGRESS', $4, $5, $6)
+        institution_id, exam_id, student_id, status, started_at, expires_at, total_marks, client_ip, workstation_id
+      ) VALUES ($1, $2, $3, 'IN_PROGRESS', $4, $5, $6, $7, $8)
       RETURNING id
     `,
-      [institutionId, examId, studentId, now.toISOString(), finalExpiry.toISOString(), exam.total_marks]
+      [institutionId, examId, studentId, now.toISOString(), finalExpiry.toISOString(), exam.total_marks, clientIp || null, workstationId]
     );
 
     attemptId = insertAttempt.rows[0].id;
@@ -937,6 +979,10 @@ export async function saveStudentAnswer(
 
   if (attempt.status !== 'IN_PROGRESS') {
     throw new ServiceError('Cannot modify answers on a submitted or expired exam.', 403);
+  }
+
+  if (attempt.is_disqualified) {
+    throw new ServiceError('Attempt has been disqualified by invigilator.', 403);
   }
 
   if (Date.now() > new Date(attempt.expires_at).getTime()) {
@@ -1274,3 +1320,588 @@ export async function listExamSubmissions(
     submissions,
   };
 }
+
+// -----------------------------------------------------------------------------
+// RESULTS & ANALYTICS SERVICES (Phase 06)
+// -----------------------------------------------------------------------------
+
+export async function getExamAnalytics(
+  examId: string,
+  institutionId: string
+): Promise<ExamAnalyticsSummary> {
+  const pool = getDatabasePool();
+
+  // 1. Fetch Exam
+  const examRes = await pool.query(
+    `SELECT id, title, total_marks, negative_marking, pass_percentage FROM exams WHERE id = $1 AND institution_id = $2`,
+    [examId, institutionId]
+  );
+
+  if (examRes.rows.length === 0) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  const exam = examRes.rows[0];
+  const totalMarks = Number(exam.total_marks);
+  const passPct = exam.pass_percentage !== null ? Number(exam.pass_percentage) : 40.0;
+  const passThreshold = (passPct / 100) * totalMarks;
+
+  // 2. Fetch Attempts
+  const attemptsRes = await pool.query(
+    `
+    SELECT 
+      id, student_id, status, score, started_at, submitted_at,
+      correct_count, incorrect_count, unanswered_count
+    FROM exam_attempts
+    WHERE exam_id = $1 AND institution_id = $2
+    ORDER BY score DESC NULLS LAST
+  `,
+    [examId, institutionId]
+  );
+
+  const allAttempts = attemptsRes.rows;
+  const totalAttempts = allAttempts.length;
+  const submittedAttempts = allAttempts.filter((a) => a.status === 'SUBMITTED' && a.score !== null);
+  const inProgressAttempts = allAttempts.filter((a) => a.status === 'IN_PROGRESS');
+  const completionRate = totalAttempts > 0 ? Math.round((submittedAttempts.length / totalAttempts) * 100 * 10) / 10 : 0;
+
+  const scores = submittedAttempts.map((a) => Number(a.score));
+
+  let averageScore = 0;
+  let medianScore = 0;
+  let highestScore = 0;
+  let lowestScore = 0;
+  let standardDeviation = 0;
+  let passCount = 0;
+  let failCount = 0;
+  let passRate = 0;
+
+  if (scores.length > 0) {
+    const sum = scores.reduce((acc, s) => acc + s, 0);
+    averageScore = Math.round((sum / scores.length) * 100) / 100;
+    highestScore = Math.max(...scores);
+    lowestScore = Math.min(...scores);
+
+    // Median
+    const sorted = [...scores].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    medianScore = sorted.length % 2 !== 0 ? sorted[mid] : Math.round(((sorted[mid - 1] + sorted[mid]) / 2) * 100) / 100;
+
+    // Standard Deviation
+    const variance = scores.reduce((acc, s) => acc + Math.pow(s - averageScore, 2), 0) / scores.length;
+    standardDeviation = Math.round(Math.sqrt(variance) * 100) / 100;
+
+    // Pass / Fail
+    passCount = scores.filter((s) => s >= passThreshold).length;
+    failCount = scores.length - passCount;
+    passRate = Math.round((passCount / scores.length) * 100 * 10) / 10;
+  }
+
+  // Score distribution bins (0-20%, 20-40%, 40-60%, 60-80%, 80-100%)
+  const binsConfig = [
+    { range: '0–20%', minPct: 0, maxPct: 20 },
+    { range: '21–40%', minPct: 20, maxPct: 40 },
+    { range: '41–60%', minPct: 40, maxPct: 60 },
+    { range: '61–80%', minPct: 60, maxPct: 80 },
+    { range: '81–100%', minPct: 80, maxPct: 100 },
+  ];
+
+  const scoreDistribution: ScoreDistributionBin[] = binsConfig.map((bin) => {
+    const minVal = (bin.minPct / 100) * totalMarks;
+    const maxVal = (bin.maxPct / 100) * totalMarks;
+
+    const count = scores.filter((s) => {
+      if (bin.minPct === 0) return s >= 0 && s <= maxVal;
+      return s > minVal && s <= maxVal;
+    }).length;
+
+    const percentage = scores.length > 0 ? Math.round((count / scores.length) * 100 * 10) / 10 : 0;
+
+    return {
+      range: bin.range,
+      min: Math.round(minVal * 10) / 10,
+      max: Math.round(maxVal * 10) / 10,
+      count,
+      percentage,
+    };
+  });
+
+  // 3. Question Item Analysis
+  const questionsRes = await pool.query(
+    `
+    SELECT 
+      q.id, q.position, q.text, q.marks, q.subject, q.topic, q.difficulty,
+      qo.id AS correct_option_id, qo.label AS correct_label
+    FROM questions q
+    JOIN question_options qo ON qo.question_id = q.id AND qo.is_correct = TRUE
+    WHERE q.exam_id = $1 AND q.institution_id = $2
+    ORDER BY q.position ASC
+  `,
+    [examId, institutionId]
+  );
+
+  const questionItemAnalysis: QuestionItemAnalysis[] = [];
+  const subjectMap = new Map<string, { count: number; totalMarks: number; totalAttempts: number; correctCount: number }>();
+
+  if (questionsRes.rows.length > 0 && submittedAttempts.length > 0) {
+    const attemptIds = submittedAttempts.map((a) => a.id);
+
+    const answersRes = await pool.query(
+      `
+      SELECT 
+        attempt_id, question_id, selected_option_id, selected_label
+      FROM student_answers
+      WHERE attempt_id = ANY($1::uuid[])
+    `,
+      [attemptIds]
+    );
+
+    // Group answers by question_id
+    const answersByQuestion = new Map<string, typeof answersRes.rows>();
+    for (const ans of answersRes.rows) {
+      const list = answersByQuestion.get(ans.question_id) || [];
+      list.push(ans);
+      answersByQuestion.set(ans.question_id, list);
+    }
+
+    // Upper 27% and lower 27% attempts for discrimination index
+    const sortedAttempts = [...submittedAttempts].sort((a, b) => Number(b.score) - Number(a.score));
+    const groupSize = Math.max(1, Math.floor(sortedAttempts.length * 0.27));
+    const upperAttempts = new Set(sortedAttempts.slice(0, groupSize).map((a) => a.id));
+    const lowerAttempts = new Set(sortedAttempts.slice(-groupSize).map((a) => a.id));
+
+    for (const q of questionsRes.rows) {
+      const qAnswers = answersByQuestion.get(q.id) || [];
+      let correctCount = 0;
+      let incorrectCount = 0;
+      let unansweredCount = 0;
+
+      const optDist = { A: 0, B: 0, C: 0, D: 0, unselected: 0 };
+      let upperCorrect = 0;
+      let lowerCorrect = 0;
+
+      const answeredAttemptIds = new Set<string>();
+
+      for (const ans of qAnswers) {
+        answeredAttemptIds.add(ans.attempt_id);
+        const label = ans.selected_label as OptionLabel | null;
+        if (label && label in optDist) {
+          optDist[label]++;
+        } else {
+          optDist.unselected++;
+        }
+
+        const isCorrect = ans.selected_label === q.correct_label;
+        if (isCorrect) {
+          correctCount++;
+          if (upperAttempts.has(ans.attempt_id)) upperCorrect++;
+          if (lowerAttempts.has(ans.attempt_id)) lowerCorrect++;
+        } else if (ans.selected_label) {
+          incorrectCount++;
+        } else {
+          unansweredCount++;
+        }
+      }
+
+      // Add missing attempts as unanswered
+      const missingCount = submittedAttempts.length - answeredAttemptIds.size;
+      unansweredCount += missingCount;
+      optDist.unselected += missingCount;
+
+      const totalSub = submittedAttempts.length;
+      const difficultyIndex = totalSub > 0 ? Math.round((correctCount / totalSub) * 100) / 100 : 0;
+
+      let discriminationIndex = 0;
+      if (sortedAttempts.length >= 3) {
+        const upperRate = upperCorrect / upperAttempts.size;
+        const lowerRate = lowerCorrect / lowerAttempts.size;
+        discriminationIndex = Math.round((upperRate - lowerRate) * 100) / 100;
+      }
+
+      questionItemAnalysis.push({
+        questionId: q.id,
+        position: q.position,
+        text: q.text,
+        marks: Number(q.marks),
+        subject: q.subject,
+        topic: q.topic,
+        difficulty: q.difficulty,
+        correctOptionLabel: q.correct_label as OptionLabel,
+        totalAttempts: totalSub,
+        correctCount,
+        incorrectCount,
+        unansweredCount,
+        difficultyIndex,
+        discriminationIndex,
+        optionDistribution: optDist,
+      });
+
+      // Subject tracking
+      const subj = q.subject || 'General';
+      const existing = subjectMap.get(subj) || { count: 0, totalMarks: 0, totalAttempts: 0, correctCount: 0 };
+      existing.count += 1;
+      existing.totalMarks += Number(q.marks);
+      existing.totalAttempts += totalSub;
+      existing.correctCount += correctCount;
+      subjectMap.set(subj, existing);
+    }
+  } else {
+    // If no submissions yet, still return question definitions
+    for (const q of questionsRes.rows) {
+      questionItemAnalysis.push({
+        questionId: q.id,
+        position: q.position,
+        text: q.text,
+        marks: Number(q.marks),
+        subject: q.subject,
+        topic: q.topic,
+        difficulty: q.difficulty,
+        correctOptionLabel: q.correct_label as OptionLabel,
+        totalAttempts: 0,
+        correctCount: 0,
+        incorrectCount: 0,
+        unansweredCount: 0,
+        difficultyIndex: 0,
+        discriminationIndex: 0,
+        optionDistribution: { A: 0, B: 0, C: 0, D: 0, unselected: 0 },
+      });
+
+      const subj = q.subject || 'General';
+      const existing = subjectMap.get(subj) || { count: 0, totalMarks: 0, totalAttempts: 0, correctCount: 0 };
+      existing.count += 1;
+      existing.totalMarks += Number(q.marks);
+      subjectMap.set(subj, existing);
+    }
+  }
+
+  const subjectPerformance: SubjectPerformance[] = Array.from(subjectMap.entries()).map(([subj, data]) => ({
+    subject: subj,
+    questionCount: data.count,
+    totalMarks: Math.round(data.totalMarks * 10) / 10,
+    averageAccuracy:
+      data.totalAttempts > 0 ? Math.round((data.correctCount / data.totalAttempts) * 100 * 10) / 10 : 0,
+  }));
+
+  return {
+    examId: exam.id,
+    examTitle: exam.title,
+    totalMarks,
+    passPercentage: passPct,
+    totalAttempts,
+    submittedAttempts: submittedAttempts.length,
+    inProgressAttempts: inProgressAttempts.length,
+    completionRate,
+    averageScore,
+    medianScore,
+    highestScore,
+    lowestScore,
+    standardDeviation,
+    passCount,
+    failCount,
+    passRate,
+    scoreDistribution,
+    questionItemAnalysis,
+    subjectPerformance,
+  };
+}
+
+export async function exportExamResultsCsv(
+  examId: string,
+  institutionId: string
+): Promise<string> {
+  const pool = getDatabasePool();
+
+  const examRes = await pool.query(
+    `SELECT title, total_marks FROM exams WHERE id = $1 AND institution_id = $2`,
+    [examId, institutionId]
+  );
+
+  if (examRes.rows.length === 0) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  const exam = examRes.rows[0];
+  const totalMarks = Number(exam.total_marks);
+
+  const subRes = await pool.query(
+    `
+    SELECT 
+      ea.id AS attempt_id,
+      u.name AS student_name,
+      u.email AS student_email,
+      ea.status,
+      ea.started_at,
+      ea.submitted_at,
+      ea.score,
+      ea.correct_count,
+      ea.incorrect_count,
+      ea.unanswered_count,
+      RANK() OVER (ORDER BY ea.score DESC NULLS LAST) as rank
+    FROM exam_attempts ea
+    JOIN users u ON u.id = ea.student_id
+    WHERE ea.exam_id = $1 AND ea.institution_id = $2
+    ORDER BY ea.score DESC NULLS LAST, ea.submitted_at ASC
+  `,
+    [examId, institutionId]
+  );
+
+  const escapeCsv = (val: string | number | null | undefined): string => {
+    if (val === null || val === undefined) return '';
+    const str = String(val);
+    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+
+  const headers = [
+    'Rank',
+    'Student Name',
+    'Email',
+    'Status',
+    'Started At',
+    'Submitted At',
+    'Duration (Minutes)',
+    'Score',
+    'Total Marks',
+    'Percentage',
+    'Correct',
+    'Incorrect',
+    'Unanswered',
+  ];
+
+  const rows = subRes.rows.map((row) => {
+    const started = row.started_at ? new Date(row.started_at) : null;
+    const submitted = row.submitted_at ? new Date(row.submitted_at) : null;
+    let durationMins = '';
+    if (started && submitted) {
+      durationMins = String(Math.round((submitted.getTime() - started.getTime()) / 60000));
+    }
+
+    const score = row.score !== null ? Number(row.score) : null;
+    const percentage = score !== null && totalMarks > 0 ? (Math.round((score / totalMarks) * 100 * 10) / 10).toFixed(1) : '';
+
+    return [
+      row.status === 'SUBMITTED' ? row.rank : '-',
+      row.student_name,
+      row.student_email,
+      row.status,
+      started ? started.toISOString() : '',
+      submitted ? submitted.toISOString() : '',
+      durationMins,
+      score !== null ? score : '',
+      totalMarks,
+      percentage ? `${percentage}%` : '',
+      row.correct_count,
+      row.incorrect_count,
+      row.unanswered_count,
+    ].map(escapeCsv).join(',');
+  });
+
+  return [headers.join(','), ...rows].join('\n');
+}
+
+export async function listStudentResults(
+  studentId: string,
+  institutionId: string
+): Promise<StudentExamHistoryItem[]> {
+  const pool = getDatabasePool();
+
+  const res = await pool.query(
+    `
+    SELECT 
+      ea.id AS attempt_id,
+      ea.exam_id,
+      e.title AS exam_title,
+      ea.status,
+      ea.started_at,
+      ea.submitted_at,
+      ea.score,
+      ea.total_marks,
+      e.pass_percentage,
+      (
+        SELECT COUNT(*) + 1 
+        FROM exam_attempts ea2 
+        WHERE ea2.exam_id = ea.exam_id 
+          AND ea2.institution_id = ea.institution_id
+          AND ea2.status = 'SUBMITTED'
+          AND ea2.score > ea.score
+      ) AS rank,
+      (
+        SELECT COUNT(*) 
+        FROM exam_attempts ea3 
+        WHERE ea3.exam_id = ea.exam_id 
+          AND ea3.institution_id = ea.institution_id
+          AND ea3.status = 'SUBMITTED'
+      ) AS total_candidates
+    FROM exam_attempts ea
+    JOIN exams e ON e.id = ea.exam_id
+    WHERE ea.student_id = $1 AND ea.institution_id = $2
+    ORDER BY ea.submitted_at DESC NULLS LAST, ea.started_at DESC
+  `,
+    [studentId, institutionId]
+  );
+
+  return res.rows.map((row) => {
+    const score = row.score !== null ? Number(row.score) : null;
+    const totalMarks = Number(row.total_marks);
+    const passPercentage = row.pass_percentage !== null ? Number(row.pass_percentage) : 40.0;
+    const percentage = score !== null && totalMarks > 0 ? Math.round((score / totalMarks) * 100 * 100) / 100 : null;
+    const passed = percentage !== null ? percentage >= passPercentage : null;
+
+    return {
+      attemptId: row.attempt_id,
+      examId: row.exam_id,
+      examTitle: row.exam_title,
+      status: row.status,
+      startedAt: new Date(row.started_at).toISOString(),
+      submittedAt: row.submitted_at ? new Date(row.submitted_at).toISOString() : null,
+      score,
+      totalMarks,
+      percentage,
+      rank: row.status === 'SUBMITTED' ? Number(row.rank) : null,
+      totalCandidates: Number(row.total_candidates),
+      passed,
+    };
+  });
+}
+
+export async function getStudentAttemptReview(
+  attemptId: string,
+  institutionId: string,
+  studentId: string
+): Promise<StudentAttemptReview> {
+  const pool = getDatabasePool();
+
+  const attemptRes = await pool.query(
+    `
+    SELECT 
+      ea.id, ea.exam_id, ea.status, ea.submitted_at, ea.score, ea.total_marks,
+      e.title AS exam_title, e.negative_marking
+    FROM exam_attempts ea
+    JOIN exams e ON e.id = ea.exam_id
+    WHERE ea.id = $1 AND ea.institution_id = $2 AND ea.student_id = $3
+  `,
+    [attemptId, institutionId, studentId]
+  );
+
+  if (attemptRes.rows.length === 0) {
+    throw new ServiceError('Attempt not found.', 404);
+  }
+
+  const attempt = attemptRes.rows[0];
+
+  if (attempt.status !== 'SUBMITTED' && attempt.status !== 'EXPIRED') {
+    throw new ServiceError('Review is only available after examination submission.', 400);
+  }
+
+  const score = Number(attempt.score || 0);
+  const totalMarks = Number(attempt.total_marks || 0);
+  const percentage = totalMarks > 0 ? Math.round((score / totalMarks) * 100 * 100) / 100 : 0;
+  const negativeMarking = Number(attempt.negative_marking || 0);
+
+  // Rank and total candidates
+  const rankRes = await pool.query(
+    `
+    SELECT 
+      (SELECT COUNT(*) + 1 FROM exam_attempts WHERE exam_id = $1 AND institution_id = $2 AND status = 'SUBMITTED' AND score > $3) AS rank,
+      (SELECT COUNT(*) FROM exam_attempts WHERE exam_id = $1 AND institution_id = $2 AND status = 'SUBMITTED') AS total_candidates
+  `,
+    [attempt.exam_id, institutionId, score]
+  );
+
+  const rank = Number(rankRes.rows[0]?.rank || 1);
+  const totalCandidates = Number(rankRes.rows[0]?.total_candidates || 1);
+
+  // Fetch all questions and options with is_correct
+  const qRes = await pool.query(
+    `
+    SELECT 
+      q.id AS question_id, q.position, q.text, q.marks, q.subject, q.topic,
+      qo.id AS option_id, qo.label, qo.text AS option_text, qo.is_correct
+    FROM questions q
+    JOIN question_options qo ON qo.question_id = q.id
+    WHERE q.exam_id = $1 AND q.institution_id = $2
+    ORDER BY q.position ASC, qo.label ASC
+  `,
+    [attempt.exam_id, institutionId]
+  );
+
+  // Fetch student saved answers
+  const ansRes = await pool.query(
+    `
+    SELECT question_id, selected_option_id, selected_label
+    FROM student_answers
+    WHERE attempt_id = $1 AND institution_id = $2
+  `,
+    [attemptId, institutionId]
+  );
+
+  const answerMap = new Map<string, { selectedOptionId: string | null; selectedLabel: OptionLabel | null }>();
+  for (const row of ansRes.rows) {
+    answerMap.set(row.question_id, {
+      selectedOptionId: row.selected_option_id,
+      selectedLabel: row.selected_label,
+    });
+  }
+
+  // Aggregate questions
+  const questionsMap = new Map<string, StudentReviewQuestion>();
+
+  for (const row of qRes.rows) {
+    if (!questionsMap.has(row.question_id)) {
+      const studentAns = answerMap.get(row.question_id);
+      questionsMap.set(row.question_id, {
+        questionId: row.question_id,
+        position: row.position,
+        text: row.text,
+        marks: Number(row.marks),
+        subject: row.subject,
+        topic: row.topic,
+        options: [],
+        selectedOptionId: studentAns?.selectedOptionId || null,
+        selectedLabel: (studentAns?.selectedLabel as OptionLabel) || null,
+        isCorrect: false,
+        marksAwarded: 0,
+      });
+    }
+
+    const q = questionsMap.get(row.question_id)!;
+    q.options.push({
+      id: row.option_id,
+      label: row.label as OptionLabel,
+      text: row.option_text,
+      isCorrect: row.is_correct,
+    });
+  }
+
+  // Determine correctness and marks per question
+  for (const q of questionsMap.values()) {
+    const correctOption = q.options.find((opt) => opt.isCorrect);
+    const isCorrect = Boolean(correctOption && q.selectedOptionId && correctOption.id === q.selectedOptionId);
+    q.isCorrect = isCorrect;
+
+    if (isCorrect) {
+      q.marksAwarded = q.marks;
+    } else if (q.selectedOptionId) {
+      q.marksAwarded = -negativeMarking;
+    } else {
+      q.marksAwarded = 0;
+    }
+  }
+
+  return {
+    attemptId,
+    examId: attempt.exam_id,
+    examTitle: attempt.exam_title,
+    status: attempt.status,
+    submittedAt: attempt.submitted_at ? new Date(attempt.submitted_at).toISOString() : new Date().toISOString(),
+    score,
+    totalMarks,
+    percentage,
+    rank,
+    totalCandidates,
+    questions: Array.from(questionsMap.values()),
+  };
+}
+
