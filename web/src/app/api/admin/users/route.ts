@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { requireRole, ROLES, Role } from '@/lib/auth';
 import { getDatabasePool } from '@/lib/db';
 import { hashPassword } from '@/lib/password';
+import { logAdminAction } from '@/lib/institution-service';
 
 export const dynamic = 'force-dynamic';
 
@@ -22,6 +23,9 @@ export async function GET(request: Request) {
        email, 
        name, 
        role, 
+       status,
+       department,
+       batch,
        created_at
      FROM users
      WHERE institution_id = $1
@@ -35,6 +39,9 @@ export async function GET(request: Request) {
     email: row.email,
     name: row.name,
     role: row.role as Role,
+    status: row.status || 'ACTIVE',
+    department: row.department || null,
+    batch: row.batch || null,
     createdAt: new Date(row.created_at).toISOString(),
   }));
 
@@ -57,7 +64,7 @@ export async function POST(request: Request) {
 
   try {
     const body = await request.json();
-    const { email, name, password, role } = body;
+    const { email, name, password, role, department, batch, status } = body;
 
     // Validation
     if (!email || typeof email !== 'string' || !email.includes('@')) {
@@ -88,6 +95,8 @@ export async function POST(request: Request) {
       );
     }
 
+    const userStatus = status && ['ACTIVE', 'SUSPENDED', 'PENDING'].includes(status) ? status : 'ACTIVE';
+
     const normalizedEmail = email.trim().toLowerCase();
     const pool = getDatabasePool();
 
@@ -109,13 +118,34 @@ export async function POST(request: Request) {
     // SECURITY: The server strictly enforces the institution_id from the authenticated admin.
     // Client-provided institution_id is explicitly disregarded.
     const insertResult = await pool.query(
-      `INSERT INTO users (institution_id, email, name, password_hash, role)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, institution_id, email, name, role, created_at`,
-      [auth.user.institutionId, normalizedEmail, name.trim(), passwordHash, role]
+      `INSERT INTO users (institution_id, email, name, password_hash, role, department, batch, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id, institution_id, email, name, role, department, batch, status, created_at`,
+      [
+        auth.user.institutionId,
+        normalizedEmail,
+        name.trim(),
+        passwordHash,
+        role,
+        department || null,
+        batch || null,
+        userStatus,
+      ]
     );
 
     const created = insertResult.rows[0];
+
+    await logAdminAction(
+      {
+        institutionId: auth.user.institutionId,
+        actorId: auth.user.id,
+        action: 'USER_CREATE',
+        targetType: 'USER',
+        targetId: created.id,
+        details: { email: created.email, role: created.role, department: created.department, batch: created.batch },
+      },
+      pool
+    );
 
     return NextResponse.json(
       {
@@ -126,6 +156,9 @@ export async function POST(request: Request) {
           email: created.email,
           name: created.name,
           role: created.role,
+          status: created.status,
+          department: created.department,
+          batch: created.batch,
           createdAt: new Date(created.created_at).toISOString(),
         },
       },

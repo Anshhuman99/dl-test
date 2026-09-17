@@ -769,6 +769,24 @@ export async function startOrResumeAttempt(
     throw new ServiceError('This examination schedule window has ended.', 400);
   }
 
+  // 2b. Candidate eligibility checks (status, department, batch)
+  const userRes = await pool.query(
+    `SELECT status, department, batch FROM users WHERE id = $1 AND institution_id = $2`,
+    [studentId, institutionId]
+  );
+  if (userRes.rows.length > 0) {
+    const u = userRes.rows[0];
+    if (u.status === 'SUSPENDED') {
+      throw new ServiceError('Candidate account is suspended. Examination access denied.', 403);
+    }
+    if (exam.target_department && u.department && u.department.toLowerCase() !== exam.target_department.toLowerCase()) {
+      throw new ServiceError(`Candidate is not eligible for this examination (Department mismatch: ${exam.target_department}).`, 403);
+    }
+    if (exam.target_batch && u.batch && u.batch.toLowerCase() !== exam.target_batch.toLowerCase()) {
+      throw new ServiceError(`Candidate is not eligible for this examination (Batch mismatch: ${exam.target_batch}).`, 403);
+    }
+  }
+
   // 3. Check for existing attempt
   const existingAttemptRes = await pool.query(
     `

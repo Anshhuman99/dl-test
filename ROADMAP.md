@@ -1,8 +1,8 @@
 # DI Test — Development Roadmap
 
-**Version:** 0.2  
-**Status:** Pilot Readiness & Reliability Achieved  
-**Purpose:** Validated CBT platform for controlled institutional computer laboratory pilot testing
+**Version:** 0.3.0  
+**Status:** Institutional Features & Operational Improvements Achieved  
+**Purpose:** Scalable, multi-department institutional CBT platform with question banking, scheduling, and analytics
 
 ---
 

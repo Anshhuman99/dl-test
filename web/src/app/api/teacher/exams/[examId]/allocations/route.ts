@@ -1,21 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { listExamAllocations, allocateCandidate } from '@/lib/pilot-service';
+import { allocateWorkstationsBatch } from '@/lib/scheduling-service';
 import { handleApiError } from '@/lib/cbt-service';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET(
   request: NextRequest,
   props: { params: Promise<{ examId: string }> }
 ) {
-  const authCheck = await requireRole(request, ['TEACHER', 'ADMIN']);
-  if (authCheck.errorResponse) return authCheck.errorResponse;
+  const { auth, errorResponse } = await requireRole(request, ['TEACHER', 'ADMIN']);
+  if (errorResponse) return errorResponse;
 
   const { examId } = await props.params;
 
   try {
     const allocations = await listExamAllocations(
       examId,
-      authCheck.auth.user.institutionId
+      auth.user.institutionId
     );
     return NextResponse.json({ allocations }, { status: 200 });
   } catch (err: unknown) {
@@ -27,31 +30,43 @@ export async function POST(
   request: NextRequest,
   props: { params: Promise<{ examId: string }> }
 ) {
-  const authCheck = await requireRole(request, ['TEACHER', 'ADMIN']);
-  if (authCheck.errorResponse) return authCheck.errorResponse;
+  const { auth, errorResponse } = await requireRole(request, ['TEACHER', 'ADMIN']);
+  if (errorResponse) return errorResponse;
 
   const { examId } = await props.params;
 
   try {
-    const body = await request.json();
-    const { studentId, workstationId } = body;
-
-    if (!studentId || typeof studentId !== 'string') {
-      return NextResponse.json(
-        { error: 'Valid studentId is required.' },
-        { status: 400 }
-      );
+    let body: Record<string, unknown> = {};
+    try {
+      body = await request.json();
+    } catch {
+      // Body is optional for batch
     }
 
-    const allocation = await allocateCandidate(
-      examId,
-      authCheck.auth.user.institutionId,
-      studentId,
-      workstationId || null
-    );
+    // Single candidate allocation (v0.2 contract)
+    if (body.studentId && typeof body.studentId === 'string') {
+      const allocation = await allocateCandidate(
+        examId,
+        auth.user.institutionId,
+        body.studentId,
+        (body.workstationId as string) || null
+      );
+      return NextResponse.json({ allocation }, { status: 201 });
+    }
 
-    return NextResponse.json({ allocation }, { status: 201 });
+    // Batch candidate allocation (v0.3 contract)
+    const result = await allocateWorkstationsBatch({
+      institutionId: auth.user.institutionId,
+      examId,
+      labName: body.labName as string | undefined,
+      studentIds: body.studentIds as string[] | undefined,
+    });
+
+    return NextResponse.json(
+      { success: true, count: result.allocatedCount, allocations: result.allocations },
+      { status: 200 }
+    );
   } catch (err: unknown) {
-    return handleApiError(err, 400);
+    return handleApiError(err);
   }
 }

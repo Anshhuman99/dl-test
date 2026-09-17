@@ -15,6 +15,9 @@ export interface SafeUser {
   email: string;
   name: string;
   role: Role;
+  status?: string;
+  department?: string | null;
+  batch?: string | null;
   createdAt: string;
 }
 
@@ -49,7 +52,7 @@ export async function createSession(userId: string, poolOverride?: Pool): Promis
   await pool.query(
     `INSERT INTO sessions (id, user_id, expires_at)
      VALUES ($1, $2, $3)`,
-    [token, userId, expiresAt]
+    [token, userId, expiresAt.toISOString()]
   );
 
   return token;
@@ -73,10 +76,12 @@ export async function revokeSession(token: string, poolOverride?: Pool): Promise
 }
 
 /**
- * Validates a session token and returns the authenticated user and institution.
- * Returns null if the session is missing, revoked, or expired.
+ * Validates a session token, returning user and institution details if valid.
  */
-export async function validateSession(token: string, poolOverride?: Pool): Promise<AuthContext | null> {
+export async function validateSession(
+  token: string,
+  poolOverride?: Pool
+): Promise<AuthContext | null> {
   if (!token || typeof token !== 'string' || token.trim().length === 0) {
     return null;
   }
@@ -95,6 +100,9 @@ export async function validateSession(token: string, poolOverride?: Pool): Promi
        u.email,
        u.name AS user_name,
        u.role,
+       u.status,
+       u.department,
+       u.batch,
        u.created_at AS user_created_at,
        i.id AS institution_id,
        i.name AS institution_name,
@@ -114,6 +122,10 @@ export async function validateSession(token: string, poolOverride?: Pool): Promi
 
   const row = res.rows[0];
 
+  if (row.status === 'SUSPENDED') {
+    return null;
+  }
+
   return {
     user: {
       id: row.user_id,
@@ -121,6 +133,9 @@ export async function validateSession(token: string, poolOverride?: Pool): Promi
       email: row.email,
       name: row.user_name,
       role: row.role as Role,
+      status: row.status || 'ACTIVE',
+      department: row.department || null,
+      batch: row.batch || null,
       createdAt: new Date(row.user_created_at).toISOString(),
     },
     session: {
