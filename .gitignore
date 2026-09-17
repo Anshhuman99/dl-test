@@ -31,6 +31,10 @@ yarn-error.log*
 __pycache__/
 *.pyc
 
+# Database Backups
+database/backups/
+*.sql.gz
+
 # System & Editor files
 .DS_Store
 *.pem

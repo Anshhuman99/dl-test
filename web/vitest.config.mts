@@ -10,6 +10,7 @@ export default defineConfig(({ mode }) => {
     test: {
       environment: 'node',
       globals: true,
+      fileParallelism: false,
     },
     resolve: {
       alias: {

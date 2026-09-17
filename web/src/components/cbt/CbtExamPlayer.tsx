@@ -5,6 +5,28 @@ import { useRouter } from 'next/navigation';
 import type { AttemptDetail, OptionLabel, StudentSavedAnswer, SecurityEventType } from '@/lib/exam-types';
 import { Confirmation } from '../exams/AuthoringControls';
 
+interface QueuedAnswerAction {
+  questionId: string;
+  selectedOptionId: string | null;
+  selectedLabel: OptionLabel | null;
+  isFlagged: boolean;
+  timestamp: number;
+}
+
+function getInitialPendingQueue(attemptId: string): QueuedAnswerAction[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const stored = localStorage.getItem(`di_pending_${attemptId}`);
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore localStorage access issues
+  }
+  return [];
+}
+
 export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetail }) {
   const router = useRouter();
   const attempt = initialAttempt;
@@ -14,13 +36,116 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
   const [submitting, setSubmitting] = useState(false);
   const [savingAnswer, setSavingAnswer] = useState(false);
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [error, setError] = useState('');
   const [securityWarning, setSecurityWarning] = useState<string | null>(null);
   const [integrityScore, setIntegrityScore] = useState<number>(100);
+
+  // Network & Persistence State
+  const [isOnline, setIsOnline] = useState<boolean>(true);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [pendingQueue, setPendingQueue] = useState<QueuedAnswerAction[]>(() =>
+    getInitialPendingQueue(attempt.id)
+  );
+  const pendingQueueCount = pendingQueue.length;
+
+  const isSyncingRef = useRef<boolean>(false);
   const lastBlurRef = useRef<number>(0);
 
   const questions = attempt.questions;
   const currentQ = questions[currentIdx];
+
+  // Helper to persist pending queue
+  const persistPending = useCallback((queue: QueuedAnswerAction[]) => {
+    try {
+      localStorage.setItem(`di_pending_${attempt.id}`, JSON.stringify(queue));
+    } catch {
+      // Ignore localStorage errors
+    }
+  }, [attempt.id]);
+
+  // Synchronize queued answers to server
+  const flushPendingQueue = useCallback(async () => {
+    if (isSyncingRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    isSyncingRef.current = true;
+    setIsSyncing(true);
+
+    try {
+      setPendingQueue((prevQueue) => {
+        if (prevQueue.length === 0) return prevQueue;
+        return [...prevQueue];
+      });
+
+      // Process items iteratively from storage
+      const currentStored = getInitialPendingQueue(attempt.id);
+      const remaining: QueuedAnswerAction[] = [];
+
+      for (let i = 0; i < currentStored.length; i++) {
+        const action = currentStored[i];
+        try {
+          const res = await fetch(`/api/student/attempts/${attempt.id}/answers`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              questionId: action.questionId,
+              selectedOptionId: action.selectedOptionId,
+              isFlagged: action.isFlagged,
+            }),
+          });
+
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            if (res.status === 403) {
+              setError(data.error || 'Examination expired or locked.');
+            }
+            // Keep current action and all subsequent actions in remaining queue
+            remaining.push(...currentStored.slice(i));
+            break;
+          }
+        } catch {
+          // Network failure, retain remaining
+          remaining.push(...currentStored.slice(i));
+          break;
+        }
+      }
+
+      persistPending(remaining);
+      setPendingQueue(remaining);
+    } finally {
+      isSyncingRef.current = false;
+      setIsSyncing(false);
+    }
+  }, [attempt.id, persistPending]);
+
+  // Listen to online/offline state
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      flushPendingQueue();
+    };
+
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    const syncInterval = setInterval(() => {
+      const stored = getInitialPendingQueue(attempt.id);
+      if (stored.length > 0) {
+        flushPendingQueue();
+      }
+    }, 8000);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      clearInterval(syncInterval);
+    };
+  }, [attempt.id, flushPendingQueue]);
 
   // Report security event to server
   const reportSecurityEvent = useCallback(
@@ -164,129 +289,181 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
     return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
   };
 
-  // Save or Update an option selection
-  const handleSelectOption = async (optionId: string, label: OptionLabel) => {
-    if (!currentQ) return;
-    setSavingAnswer(true);
-    setError('');
+  // Queue an answer action for resilient persistence
+  const enqueueAnswerAction = useCallback(async (action: QueuedAnswerAction) => {
+    // 1. Immediately apply to local state so UI updates instantly
+    setAnswers((prev) => ({
+      ...prev,
+      [action.questionId]: {
+        questionId: action.questionId,
+        selectedOptionId: action.selectedOptionId,
+        selectedLabel: action.selectedLabel,
+        isFlagged: action.isFlagged,
+      },
+    }));
 
-    const isFlagged = Boolean(answers[currentQ.id]?.isFlagged);
+    // 2. Try direct network call if online
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      setSavingAnswer(true);
+      try {
+        const res = await fetch(`/api/student/attempts/${attempt.id}/answers`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            questionId: action.questionId,
+            selectedOptionId: action.selectedOptionId,
+            isFlagged: action.isFlagged,
+          }),
+        });
 
-    try {
-      const res = await fetch(`/api/student/attempts/${attempt.id}/answers`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          questionId: currentQ.id,
-          selectedOptionId: optionId,
-          isFlagged,
-        }),
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to save answer.');
+        if (res.ok) {
+          setSavingAnswer(false);
+          return;
+        }
+      } catch {
+        // Fall back to queue
+      } finally {
+        setSavingAnswer(false);
       }
-
-      setAnswers((prev) => ({
-        ...prev,
-        [currentQ.id]: {
-          questionId: currentQ.id,
-          selectedOptionId: optionId,
-          selectedLabel: label,
-          isFlagged,
-        },
-      }));
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Error saving answer.');
-    } finally {
-      setSavingAnswer(false);
     }
-  };
+
+    // 3. Fallback: add to queue and persist
+    setPendingQueue((prev) => {
+      const filtered = prev.filter((a) => a.questionId !== action.questionId);
+      const updated = [...filtered, action];
+      persistPending(updated);
+      return updated;
+    });
+
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      flushPendingQueue();
+    }
+  }, [attempt.id, flushPendingQueue, persistPending]);
+
+  // Save or Update an option selection
+  const handleSelectOption = useCallback(async (optionId: string, label: OptionLabel) => {
+    if (!currentQ) return;
+    setError('');
+    const isFlagged = Boolean(answers[currentQ.id]?.isFlagged);
+    await enqueueAnswerAction({
+      questionId: currentQ.id,
+      selectedOptionId: optionId,
+      selectedLabel: label,
+      isFlagged,
+      timestamp: Date.now(),
+    });
+  }, [currentQ, answers, enqueueAnswerAction]);
 
   // Clear answer
-  const handleClearAnswer = async () => {
+  const handleClearAnswer = useCallback(async () => {
     if (!currentQ) return;
-    setSavingAnswer(true);
     setError('');
-
     const isFlagged = Boolean(answers[currentQ.id]?.isFlagged);
-
-    try {
-      const res = await fetch(`/api/student/attempts/${attempt.id}/answers`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          questionId: currentQ.id,
-          selectedOptionId: null,
-          isFlagged,
-        }),
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to clear answer.');
-      }
-
-      setAnswers((prev) => ({
-        ...prev,
-        [currentQ.id]: {
-          questionId: currentQ.id,
-          selectedOptionId: null,
-          selectedLabel: null,
-          isFlagged,
-        },
-      }));
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Error clearing answer.');
-    } finally {
-      setSavingAnswer(false);
-    }
-  };
+    await enqueueAnswerAction({
+      questionId: currentQ.id,
+      selectedOptionId: null,
+      selectedLabel: null,
+      isFlagged,
+      timestamp: Date.now(),
+    });
+  }, [currentQ, answers, enqueueAnswerAction]);
 
   // Toggle flag / review
-  const handleToggleFlag = async () => {
+  const handleToggleFlag = useCallback(async () => {
     if (!currentQ) return;
-    setSavingAnswer(true);
     setError('');
-
     const currentAns = answers[currentQ.id];
     const newFlagged = !Boolean(currentAns?.isFlagged);
+    await enqueueAnswerAction({
+      questionId: currentQ.id,
+      selectedOptionId: currentAns?.selectedOptionId || null,
+      selectedLabel: currentAns?.selectedLabel || null,
+      isFlagged: newFlagged,
+      timestamp: Date.now(),
+    });
+  }, [currentQ, answers, enqueueAnswerAction]);
 
-    try {
-      const res = await fetch(`/api/student/attempts/${attempt.id}/answers`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          questionId: currentQ.id,
-          selectedOptionId: currentAns?.selectedOptionId || null,
-          isFlagged: newFlagged,
-        }),
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to update flag.');
+  // Keyboard navigation & accessibility handler
+  useEffect(() => {
+    const handleCbtKeyNavigation = (e: KeyboardEvent) => {
+      if (
+        showSubmitConfirm ||
+        showShortcutsModal ||
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)
+      ) {
+        return;
       }
 
-      setAnswers((prev) => ({
-        ...prev,
-        [currentQ.id]: {
-          questionId: currentQ.id,
-          selectedOptionId: currentAns?.selectedOptionId || null,
-          selectedLabel: currentAns?.selectedLabel || null,
-          isFlagged: newFlagged,
-        },
-      }));
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Error updating flag.');
-    } finally {
-      setSavingAnswer(false);
-    }
-  };
+      // Previous Question: ArrowLeft or P / p
+      if (e.key === 'ArrowLeft' || e.key === 'p' || e.key === 'P') {
+        e.preventDefault();
+        setCurrentIdx((idx) => Math.max(0, idx - 1));
+        return;
+      }
+
+      // Next Question: ArrowRight or N / n
+      if (e.key === 'ArrowRight' || e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        setCurrentIdx((idx) => Math.min(questions.length - 1, idx + 1));
+        return;
+      }
+
+      // Toggle Flag / Review: M / m or F / f
+      if (e.key === 'm' || e.key === 'M' || e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        handleToggleFlag();
+        return;
+      }
+
+      // Clear Response: C / c or Delete
+      if (e.key === 'c' || e.key === 'C' || e.key === 'Delete') {
+        e.preventDefault();
+        handleClearAnswer();
+        return;
+      }
+
+      // Select MCQ option 1-4 or A-D
+      if (currentQ && currentQ.options.length > 0) {
+        let targetOptIdx = -1;
+        if (e.key === '1' || e.key === 'a' || e.key === 'A') targetOptIdx = 0;
+        else if (e.key === '2' || e.key === 'b' || e.key === 'B') targetOptIdx = 1;
+        else if (e.key === '3' || e.key === 'c' || e.key === 'C') targetOptIdx = 2;
+        else if (e.key === '4' || e.key === 'd' || e.key === 'D') targetOptIdx = 3;
+
+        if (targetOptIdx >= 0 && targetOptIdx < currentQ.options.length) {
+          e.preventDefault();
+          const targetOpt = currentQ.options[targetOptIdx];
+          handleSelectOption(targetOpt.id, targetOpt.label);
+          return;
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleCbtKeyNavigation);
+    return () => window.removeEventListener('keydown', handleCbtKeyNavigation);
+  }, [
+    showSubmitConfirm,
+    showShortcutsModal,
+    currentQ,
+    questions.length,
+    handleClearAnswer,
+    handleSelectOption,
+    handleToggleFlag,
+  ]);
 
   // Manual Submit
   const handleManualSubmit = async () => {
+    if (pendingQueue.length > 0) {
+      await flushPendingQueue();
+      const remaining = getInitialPendingQueue(attempt.id);
+      if (remaining.length > 0) {
+        setError(
+          'Network connection lost. Some answers are waiting to synchronize. Please check your network connection before submitting.'
+        );
+        return;
+      }
+    }
+
     setSubmitting(true);
     setError('');
     try {
@@ -296,6 +473,11 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
       if (!res.ok) {
         const data = await res.json();
         throw new Error(data.error || 'Failed to submit examination.');
+      }
+      try {
+        localStorage.removeItem(`di_pending_${attempt.id}`);
+      } catch {
+        // Ignore
       }
       router.push(`/dashboard/student/cbt/${attempt.id}/result`);
     } catch (err: unknown) {
@@ -329,7 +511,27 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
             </p>
           </div>
 
-          <div className="flex items-center gap-6">
+          <div className="flex items-center gap-4 sm:gap-6">
+            {/* Network / Sync Status Indicator */}
+            <div className="flex items-center gap-2">
+              {!isOnline ? (
+                <span className="flex items-center gap-1.5 rounded-full bg-rose-950 border border-rose-800 px-3 py-1 text-xs font-semibold text-rose-300">
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
+                  Offline ({pendingQueueCount} queued)
+                </span>
+              ) : isSyncing || pendingQueueCount > 0 ? (
+                <span className="flex items-center gap-1.5 rounded-full bg-indigo-950 border border-indigo-800 px-3 py-1 text-xs font-semibold text-indigo-300">
+                  <span className="w-2 h-2 rounded-full bg-indigo-400 animate-pulse" />
+                  Syncing ({pendingQueueCount})...
+                </span>
+              ) : (
+                <span className="hidden md:flex items-center gap-1.5 rounded-full bg-neutral-900 border border-neutral-800 px-2.5 py-1 text-xs text-emerald-400">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  Saved
+                </span>
+              )}
+            </div>
+
             {/* Countdown timer */}
             <div className="flex items-center gap-2 rounded-lg bg-neutral-950 border border-neutral-800 px-4 py-1.5">
               <span className="text-xs text-neutral-400 uppercase font-semibold">Time Remaining:</span>
@@ -341,6 +543,16 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                 {formatTime(remainingSeconds)}
               </span>
             </div>
+
+            {/* Keyboard Shortcuts Button */}
+            <button
+              type="button"
+              onClick={() => setShowShortcutsModal(true)}
+              className="hidden lg:flex items-center gap-1 rounded-lg border border-neutral-800 bg-neutral-950 px-2.5 py-1.5 text-xs text-neutral-400 hover:text-neutral-200 hover:border-neutral-700 cursor-pointer transition"
+              title="View Keyboard Navigation Shortcuts"
+            >
+              ⌨ <span className="font-medium">Shortcuts</span>
+            </button>
 
             {/* Integrity Score Badge */}
             <div className="hidden sm:flex items-center gap-1.5 rounded-lg bg-neutral-950 border border-neutral-800 px-3 py-1.5 text-xs">
@@ -369,6 +581,17 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
           </div>
         </div>
       </header>
+
+      {/* Network Offline Alert Banner */}
+      {!isOnline && (
+        <div className="bg-amber-950/90 border-b border-amber-800 px-6 py-2 text-xs font-semibold text-amber-200 flex items-center justify-between z-10 sticky top-14">
+          <div className="flex items-center gap-2">
+            <span className="text-base">📡</span>
+            <span>Network disconnected. Your answers are safely stored locally and will sync automatically once reconnected.</span>
+          </div>
+          <span className="text-amber-300 font-mono">{pendingQueueCount} answers queued</span>
+        </div>
+      )}
 
       {/* Security Incident Warning Banner */}
       {securityWarning && (
@@ -427,7 +650,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
 
               {/* MCQ Options */}
               <div className="space-y-3 pt-2">
-                {currentQ.options.map((opt) => {
+                {currentQ.options.map((opt, optIdx) => {
                   const isSelected = answers[currentQ.id]?.selectedOptionId === opt.id;
                   return (
                     <button
@@ -435,22 +658,27 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                       type="button"
                       disabled={savingAnswer}
                       onClick={() => handleSelectOption(opt.id, opt.label)}
-                      className={`w-full text-left flex items-center gap-4 rounded-xl border p-4 transition cursor-pointer ${
+                      className={`w-full text-left flex items-center justify-between gap-4 rounded-xl border p-4 transition cursor-pointer ${
                         isSelected
                           ? 'border-indigo-500 bg-indigo-950/40 text-neutral-100 ring-2 ring-indigo-500'
                           : 'border-neutral-800 bg-neutral-950/80 text-neutral-300 hover:border-neutral-700 hover:bg-neutral-800/40'
                       }`}
                     >
-                      <span
-                        className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-sm shrink-0 border ${
-                          isSelected
-                            ? 'bg-indigo-600 border-indigo-500 text-white'
-                            : 'border-neutral-700 bg-neutral-800 text-neutral-300'
-                        }`}
-                      >
-                        {opt.label}
+                      <div className="flex items-center gap-4">
+                        <span
+                          className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-sm shrink-0 border ${
+                            isSelected
+                              ? 'bg-indigo-600 border-indigo-500 text-white'
+                              : 'border-neutral-700 bg-neutral-800 text-neutral-300'
+                          }`}
+                        >
+                          {opt.label}
+                        </span>
+                        <span className="text-sm font-medium">{opt.text}</span>
+                      </div>
+                      <span className="text-xs text-neutral-500 font-mono hidden sm:inline">
+                        [{optIdx + 1}]
                       </span>
-                      <span className="text-sm font-medium">{opt.text}</span>
                     </button>
                   );
                 })}
@@ -468,6 +696,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                 className="rounded-lg border border-neutral-700 px-4 py-2 text-sm font-medium hover:bg-neutral-800 text-neutral-300 transition cursor-pointer disabled:opacity-40"
                 disabled={!answers[currentQ?.id]?.selectedOptionId || savingAnswer}
                 onClick={handleClearAnswer}
+                title="Clear selected option (C or Delete)"
               >
                 Clear Response
               </button>
@@ -480,6 +709,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                 }`}
                 disabled={savingAnswer}
                 onClick={handleToggleFlag}
+                title="Mark question for review (M or F)"
               >
                 {answers[currentQ?.id]?.isFlagged ? '★ Marked for Review' : '☆ Mark for Review'}
               </button>
@@ -491,6 +721,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                 className="rounded-lg border border-neutral-700 px-5 py-2 text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
                 disabled={currentIdx === 0}
                 onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
+                title="Previous Question (← or P)"
               >
                 ← Previous
               </button>
@@ -499,6 +730,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                 className="rounded-lg bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-40 cursor-pointer"
                 disabled={currentIdx === totalQuestions - 1}
                 onClick={() => setCurrentIdx((i) => Math.min(totalQuestions - 1, i + 1))}
+                title="Next Question (→ or N)"
               >
                 Next →
               </button>
@@ -508,9 +740,14 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
 
         {/* Right / Question Palette Sidebar (4 cols) */}
         <aside className="lg:col-span-4 rounded-xl border border-neutral-800 bg-neutral-900 p-6 space-y-6">
-          <h2 className="text-sm font-bold uppercase tracking-wider text-neutral-300">
-            Question Palette
-          </h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold uppercase tracking-wider text-neutral-300">
+              Question Palette
+            </h2>
+            <span className="text-xs text-neutral-400 font-medium">
+              {answeredCount}/{totalQuestions} Answered
+            </span>
+          </div>
 
           {/* Legend */}
           <div className="grid grid-cols-2 gap-2 text-xs">
@@ -541,7 +778,9 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
               const isCurrent = idx === currentIdx;
 
               let colorClass = 'bg-neutral-800/80 text-neutral-300 hover:bg-neutral-700';
-              if (isFlagged) {
+              if (isFlagged && isAnswered) {
+                colorClass = 'bg-purple-600 text-white font-bold hover:bg-purple-500';
+              } else if (isFlagged) {
                 colorClass = 'bg-amber-600/80 text-white font-bold hover:bg-amber-500';
               } else if (isAnswered) {
                 colorClass = 'bg-emerald-600 text-white font-bold hover:bg-emerald-500';
@@ -555,6 +794,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                   className={`h-11 rounded-lg text-xs font-semibold flex items-center justify-center transition cursor-pointer ${colorClass} ${
                     isCurrent ? 'ring-2 ring-indigo-400 ring-offset-2 ring-offset-neutral-900 scale-105' : ''
                   }`}
+                  title={`Question ${q.position}${isAnswered ? ' (Answered)' : ''}${isFlagged ? ' (Flagged)' : ''}`}
                 >
                   {q.position}
                 </button>
@@ -575,41 +815,109 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
         </aside>
       </div>
 
-      {/* Submit Confirmation Modal */}
+      {/* Pre-Submission Itemized Review Modal */}
       {showSubmitConfirm && (
         <Confirmation
-          title="Submit Examination?"
-          confirmLabel="Yes, Submit Now"
+          title="Confirm Examination Submission"
+          confirmLabel={submitting ? 'Submitting...' : 'Confirm & Finish Exam'}
           busy={submitting}
           error={error}
           onCancel={() => setShowSubmitConfirm(false)}
           onConfirm={handleManualSubmit}
         >
-          <div className="space-y-3">
-            <p>Are you sure you want to finish and submit your examination?</p>
-            <div className="rounded-lg border border-neutral-800 bg-neutral-950 p-3 space-y-1.5 text-xs">
-              <div className="flex justify-between">
-                <span className="text-neutral-400">Total Questions:</span>
-                <span className="font-semibold text-neutral-200">{totalQuestions}</span>
+          <div className="space-y-4 text-sm">
+            <p className="text-neutral-300">
+              Please review your summary before final submission:
+            </p>
+
+            <div className="rounded-xl border border-neutral-800 bg-neutral-950 p-4 space-y-2 text-xs">
+              <div className="flex justify-between pb-1 border-b border-neutral-800 font-semibold text-neutral-200">
+                <span>Total Exam Questions</span>
+                <span>{totalQuestions}</span>
               </div>
-              <div className="flex justify-between text-emerald-400">
-                <span>Answered:</span>
-                <span className="font-semibold">{answeredCount}</span>
+              <div className="flex justify-between text-emerald-400 font-medium">
+                <span>✓ Questions Answered:</span>
+                <span>{answeredCount}</span>
               </div>
-              <div className="flex justify-between text-rose-400">
-                <span>Unanswered:</span>
-                <span className="font-semibold">{unansweredCount}</span>
+              <div className="flex justify-between text-rose-400 font-medium">
+                <span>✕ Questions Unanswered:</span>
+                <span>{unansweredCount}</span>
               </div>
-              <div className="flex justify-between text-amber-400">
-                <span>Marked for Review:</span>
-                <span className="font-semibold">{flaggedCount}</span>
+              <div className="flex justify-between text-amber-400 font-medium">
+                <span>★ Marked for Review:</span>
+                <span>{flaggedCount}</span>
               </div>
+              {pendingQueueCount > 0 && (
+                <div className="flex justify-between text-indigo-400 font-medium pt-1 border-t border-neutral-800">
+                  <span>↻ Pending Cloud Sync:</span>
+                  <span>{pendingQueueCount} items</span>
+                </div>
+              )}
             </div>
+
+            {unansweredCount > 0 && (
+              <div className="rounded-lg border border-amber-900/50 bg-amber-950/30 p-2.5 text-xs text-amber-200 flex items-center gap-2">
+                <span>⚠️</span>
+                <span>You have <strong>{unansweredCount}</strong> unanswered question(s). Unanswered questions yield zero marks.</span>
+              </div>
+            )}
+
             <p className="text-xs text-neutral-400">
-              Once submitted, your answers will be evaluated and locked permanently.
+              After confirming, your examination attempt will be submitted and locked immediately. You will not be able to change any answers.
             </p>
           </div>
         </Confirmation>
+      )}
+
+      {/* Keyboard Shortcuts Modal */}
+      {showShortcutsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="max-w-md w-full rounded-xl border border-neutral-800 bg-neutral-900 p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
+              <h3 className="text-base font-bold text-neutral-100 flex items-center gap-2">
+                ⌨ <span>Keyboard Navigation Shortcuts</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="text-neutral-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="flex justify-between py-1 border-b border-neutral-800/60">
+                <span className="text-neutral-300">Previous Question</span>
+                <kbd className="px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 font-mono text-neutral-200">← or P</kbd>
+              </div>
+              <div className="flex justify-between py-1 border-b border-neutral-800/60">
+                <span className="text-neutral-300">Next Question</span>
+                <kbd className="px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 font-mono text-neutral-200">→ or N</kbd>
+              </div>
+              <div className="flex justify-between py-1 border-b border-neutral-800/60">
+                <span className="text-neutral-300">Select Option A, B, C, D</span>
+                <kbd className="px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 font-mono text-neutral-200">1, 2, 3, 4 (or A, B, C, D)</kbd>
+              </div>
+              <div className="flex justify-between py-1 border-b border-neutral-800/60">
+                <span className="text-neutral-300">Mark for Review (Toggle)</span>
+                <kbd className="px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 font-mono text-neutral-200">M or F</kbd>
+              </div>
+              <div className="flex justify-between py-1 border-b border-neutral-800/60">
+                <span className="text-neutral-300">Clear Answer Response</span>
+                <kbd className="px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 font-mono text-neutral-200">C or Delete</kbd>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowShortcutsModal(false)}
+              className="w-full rounded-lg bg-indigo-600 py-2 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+            >
+              Got it
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

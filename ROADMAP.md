@@ -1,8 +1,8 @@
 # DI Test — Development Roadmap
 
-**Version:** 0.1  
-**Status:** Active  
-**Purpose:** Roadmap from empty repository to first working DI Test prototype
+**Version:** 0.2  
+**Status:** Pilot Readiness & Reliability Achieved  
+**Purpose:** Validated CBT platform for controlled institutional computer laboratory pilot testing
 
 ---
 
