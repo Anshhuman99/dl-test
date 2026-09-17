@@ -1,6 +1,8 @@
 import { requireServerRole } from '@/lib/auth-server';
+import { listStudentAvailableExams } from '@/lib/cbt-service';
 import { DashboardHeader } from '@/components/DashboardHeader';
 import { StudentProfileCard } from './StudentProfileCard';
+import { StudentExamsList } from '@/components/cbt/StudentExamsList';
 
 export const dynamic = 'force-dynamic';
 
@@ -8,11 +10,13 @@ export default async function StudentDashboardPage() {
   // Server-side guard: Only authenticated STUDENT can access
   const auth = await requireServerRole(['STUDENT']);
 
+  const exams = await listStudentAvailableExams(auth.user.institutionId, auth.user.id);
+
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 flex flex-col font-sans">
       <DashboardHeader user={auth.user} institution={auth.institution} />
 
-      <main className="flex-1 max-w-4xl w-full mx-auto p-6 md:p-10 space-y-6">
+      <main className="flex-1 max-w-4xl w-full mx-auto p-6 md:p-10 space-y-8">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 className="text-2xl font-bold tracking-tight text-white">Student Candidate Portal</h2>
@@ -25,21 +29,15 @@ export default async function StudentDashboardPage() {
           </span>
         </div>
 
-        {/* Phase Scope Boundary Notice */}
-        <div className="rounded-xl border border-neutral-800 bg-neutral-900/60 p-4 text-xs text-neutral-400 flex items-start gap-3">
-          <div className="w-2 h-2 rounded-full bg-emerald-500 mt-1.5 shrink-0" />
-          <div>
-            <span className="font-semibold text-neutral-200">Phase 02 Scope: </span>
-            Computer-Based Test (CBT) interface and real-time exam taking are scheduled for Phase 04 per ROADMAP.md. In Phase 02, your account identity and institutional affiliation are verified.
-          </div>
-        </div>
+        {/* Scheduled Examinations List (Phases 04 & 05) */}
+        <StudentExamsList initialExams={exams} />
 
-        {/* Candidate Profile Details & Tamper Testing */}
+        {/* Candidate Profile Details */}
         <StudentProfileCard user={auth.user} institution={auth.institution} />
       </main>
 
       <footer className="border-t border-neutral-800 py-4 px-6 text-center text-xs text-neutral-500">
-        DI Test CBT Platform &bull; Phase 02 Auth & Isolation Enforced
+        DI Test CBT Platform &bull; Phases 01–05 Multi-Tenant Testing System
       </footer>
     </div>
   );

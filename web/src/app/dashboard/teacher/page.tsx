@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { requireServerRole } from '@/lib/auth-server';
 import { getDatabasePool } from '@/lib/db';
 import { DashboardHeader } from '@/components/DashboardHeader';
@@ -46,13 +47,20 @@ export default async function TeacherDashboardPage() {
           </span>
         </div>
 
-        {/* Phase Boundary Notice */}
-        <div className="rounded-xl border border-neutral-800 bg-neutral-900/60 p-4 text-xs text-neutral-400 flex items-start gap-3">
-          <div className="w-2 h-2 rounded-full bg-blue-500 mt-1.5 shrink-0" />
+        {/* Exam Authoring Navigation (Phase 03 - 05) */}
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 rounded-xl border border-indigo-900/60 bg-indigo-950/20 p-5">
           <div>
-            <span className="font-semibold text-neutral-200">Phase 02 Scope: </span>
-            Exam authoring and question bank capabilities are scheduled for Phase 03. Currently active features are candidate roster management, server-side authentication, and multi-tenant isolation.
+            <h3 className="text-base font-semibold text-neutral-100">Examination Authoring & Assessment</h3>
+            <p className="text-xs text-neutral-400 mt-1">
+              Create and configure exams, author MCQ questions, publish CBT tests, and review student evaluation results.
+            </p>
           </div>
+          <Link
+            href="/dashboard/teacher/exams"
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 transition shrink-0"
+          >
+            Manage Examinations →
+          </Link>
         </div>
 
         {/* Students List and ID Access Testing */}

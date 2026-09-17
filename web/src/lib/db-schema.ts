@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE INDEX IF NOT EXISTS idx_users_institution_id ON users(institution_id);
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_id_institution_id ON users(id, institution_id);
 
 CREATE TABLE IF NOT EXISTS sessions (
   id VARCHAR(128) PRIMARY KEY,
@@ -50,19 +51,127 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS exams (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id UUID NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+  created_by UUID NOT NULL,
+  title VARCHAR(255) NOT NULL CHECK (char_length(btrim(title)) > 0),
+  instructions TEXT NOT NULL DEFAULT '' CHECK (char_length(instructions) <= 10000),
+  duration_minutes INTEGER NOT NULL CHECK (duration_minutes BETWEEN 1 AND 1440),
+  total_marks NUMERIC(10,2) NOT NULL CHECK (total_marks > 0 AND total_marks <= 100000),
+  negative_marking NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (negative_marking >= 0 AND negative_marking <= 100000),
+  starts_at TIMESTAMPTZ,
+  ends_at TIMESTAMPTZ,
+  status VARCHAR(20) NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'PUBLISHED')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  published_at TIMESTAMPTZ,
+  CONSTRAINT exams_id_institution_key UNIQUE (id, institution_id),
+  CONSTRAINT exams_creator_institution_fk FOREIGN KEY (created_by, institution_id)
+    REFERENCES users(id, institution_id) ON DELETE NO ACTION,
+  CONSTRAINT exams_schedule_check CHECK (
+    (starts_at IS NULL AND ends_at IS NULL) OR
+    (starts_at IS NOT NULL AND ends_at IS NOT NULL AND isfinite(starts_at) AND isfinite(ends_at)
+      AND ends_at > starts_at AND ends_at - starts_at >= duration_minutes * INTERVAL '1 minute')
+  ),
+  CONSTRAINT exams_publication_check CHECK (
+    (status = 'DRAFT' AND published_at IS NULL) OR
+    (status = 'PUBLISHED' AND published_at IS NOT NULL AND isfinite(published_at)
+      AND starts_at IS NOT NULL AND ends_at IS NOT NULL AND char_length(btrim(instructions)) > 0)
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_exams_institution_status ON exams(institution_id, status);
+CREATE INDEX IF NOT EXISTS idx_exams_creator_institution ON exams(created_by, institution_id);
+
+CREATE TABLE IF NOT EXISTS questions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id UUID NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+  exam_id UUID NOT NULL,
+  text TEXT NOT NULL CHECK (char_length(btrim(text)) > 0 AND char_length(text) <= 10000),
+  position INTEGER NOT NULL CHECK (position > 0),
+  marks NUMERIC(10,2) NOT NULL CHECK (marks > 0 AND marks <= 100000),
+  subject VARCHAR(120),
+  topic VARCHAR(120),
+  difficulty VARCHAR(10) CHECK (difficulty IN ('EASY', 'MEDIUM', 'HARD')),
+  CONSTRAINT questions_id_institution_key UNIQUE (id, institution_id),
+  CONSTRAINT questions_exam_institution_fk FOREIGN KEY (exam_id, institution_id)
+    REFERENCES exams(id, institution_id) ON DELETE CASCADE,
+  CONSTRAINT questions_exam_position_key UNIQUE (exam_id, position) DEFERRABLE INITIALLY IMMEDIATE
+);
+
+CREATE INDEX IF NOT EXISTS idx_questions_institution_id ON questions(institution_id);
+
+CREATE TABLE IF NOT EXISTS question_options (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id UUID NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+  question_id UUID NOT NULL,
+  label CHAR(1) NOT NULL CHECK (label IN ('A', 'B', 'C', 'D')),
+  text TEXT NOT NULL CHECK (char_length(btrim(text)) > 0 AND char_length(text) <= 2000),
+  is_correct BOOLEAN NOT NULL DEFAULT FALSE,
+  CONSTRAINT question_options_id_institution_key UNIQUE (id, institution_id),
+  CONSTRAINT question_options_question_institution_fk FOREIGN KEY (question_id, institution_id)
+    REFERENCES questions(id, institution_id) ON DELETE CASCADE,
+  CONSTRAINT question_options_question_label_key UNIQUE (question_id, label)
+);
+
+CREATE INDEX IF NOT EXISTS idx_question_options_institution_id ON question_options(institution_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_question_options_one_correct
+  ON question_options(question_id) WHERE is_correct;
+
+CREATE TABLE IF NOT EXISTS exam_attempts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id UUID NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+  exam_id UUID NOT NULL,
+  student_id UUID NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'IN_PROGRESS' CHECK (status IN ('IN_PROGRESS', 'SUBMITTED', 'EXPIRED')),
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  submitted_at TIMESTAMPTZ,
+  score NUMERIC(10,2),
+  total_marks NUMERIC(10,2),
+  correct_count INTEGER NOT NULL DEFAULT 0,
+  incorrect_count INTEGER NOT NULL DEFAULT 0,
+  unanswered_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT exam_attempts_id_institution_key UNIQUE (id, institution_id),
+  CONSTRAINT exam_attempts_exam_institution_fk FOREIGN KEY (exam_id, institution_id)
+    REFERENCES exams(id, institution_id) ON DELETE CASCADE,
+  CONSTRAINT exam_attempts_student_institution_fk FOREIGN KEY (student_id, institution_id)
+    REFERENCES users(id, institution_id) ON DELETE CASCADE,
+  CONSTRAINT exam_attempts_student_exam_key UNIQUE (exam_id, student_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_exam_attempts_student ON exam_attempts(student_id, status);
+CREATE INDEX IF NOT EXISTS idx_exam_attempts_exam ON exam_attempts(exam_id, status);
+
+CREATE TABLE IF NOT EXISTS student_answers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id UUID NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+  attempt_id UUID NOT NULL,
+  question_id UUID NOT NULL,
+  selected_option_id UUID,
+  selected_label CHAR(1) CHECK (selected_label IN ('A', 'B', 'C', 'D')),
+  is_flagged BOOLEAN NOT NULL DEFAULT FALSE,
+  answered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT student_answers_id_institution_key UNIQUE (id, institution_id),
+  CONSTRAINT student_answers_attempt_institution_fk FOREIGN KEY (attempt_id, institution_id)
+    REFERENCES exam_attempts(id, institution_id) ON DELETE CASCADE,
+  CONSTRAINT student_answers_question_institution_fk FOREIGN KEY (question_id, institution_id)
+    REFERENCES questions(id, institution_id) ON DELETE CASCADE,
+  CONSTRAINT student_answers_attempt_question_key UNIQUE (attempt_id, question_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_student_answers_attempt ON student_answers(attempt_id);
 `;
 
-/**
- * Initializes database tables and indexes if they do not exist.
- */
 export async function initDatabase(poolOverride?: Pool): Promise<void> {
   const pool = poolOverride || getDatabasePool();
   await pool.query(DDL_SCHEMA);
 }
 
-/**
- * Seeds the database with standard institutions and test accounts for Phase 02.
- */
 export async function seedDatabase(poolOverride?: Pool): Promise<void> {
   const pool = poolOverride || getDatabasePool();
   await initDatabase(pool);
@@ -154,5 +263,169 @@ export async function seedDatabase(poolOverride?: Pool): Promise<void> {
         role = EXCLUDED.role,
         updated_at = NOW();
     `, [u.id, u.institution_id, u.email, u.name, u.password_hash, u.role]);
+  }
+
+  // 4. Seed Seed Exams (Drafts & Published) for tests
+  const seedExams = [
+    {
+      id: 'a0000000-0000-0000-0000-000000000101',
+      institutionId: INSTITUTION_A_ID,
+      teacherId: USER_TEACHER_A_ID,
+      title: 'Apex Mathematics Practice (Draft)',
+      status: 'DRAFT',
+      durationMinutes: 30,
+      totalMarks: 5,
+      negativeMarking: 1,
+      instructions: 'Choose exactly one answer for each question.',
+      startsAt: null,
+      endsAt: null,
+      publishedAt: null,
+      questionId: 'a0000000-0000-0000-0000-000000000201',
+      text: 'What is the value of 6 multiplied by 7?',
+      subject: 'Mathematics',
+      topic: 'Arithmetic',
+      options: [
+        { id: 'a0000000-0000-0000-0000-000000000301', label: 'A', text: '36', isCorrect: false },
+        { id: 'a0000000-0000-0000-0000-000000000302', label: 'B', text: '42', isCorrect: true },
+        { id: 'a0000000-0000-0000-0000-000000000303', label: 'C', text: '48', isCorrect: false },
+        { id: 'a0000000-0000-0000-0000-000000000304', label: 'D', text: '49', isCorrect: false },
+      ],
+    },
+    {
+      id: 'a0000000-0000-0000-0000-000000000102',
+      institutionId: INSTITUTION_A_ID,
+      teacherId: USER_TEACHER_A_ID,
+      title: 'Apex General Science Exam (Published)',
+      status: 'PUBLISHED',
+      durationMinutes: 60,
+      totalMarks: 10,
+      negativeMarking: 2,
+      instructions: 'Standard CBT Exam. Read each question carefully before answering.',
+      startsAt: new Date(Date.now() - 3600000).toISOString(), // 1 hour ago
+      endsAt: new Date(Date.now() + 86400000).toISOString(),   // 24 hours from now
+      publishedAt: new Date(Date.now() - 3600000).toISOString(),
+      questions: [
+        {
+          id: 'a0000000-0000-0000-0000-000000000202',
+          text: 'What is the chemical symbol for Water?',
+          position: 1,
+          marks: 5,
+          subject: 'Chemistry',
+          topic: 'Compounds',
+          difficulty: 'EASY',
+          options: [
+            { id: 'a0000000-0000-0000-0000-000000000305', label: 'A', text: 'CO2', isCorrect: false },
+            { id: 'a0000000-0000-0000-0000-000000000306', label: 'B', text: 'H2O', isCorrect: true },
+            { id: 'a0000000-0000-0000-0000-000000000307', label: 'C', text: 'NaCl', isCorrect: false },
+            { id: 'a0000000-0000-0000-0000-000000000308', label: 'D', text: 'O2', isCorrect: false },
+          ],
+        },
+        {
+          id: 'a0000000-0000-0000-0000-000000000203',
+          text: 'What planet is known as the Red Planet?',
+          position: 2,
+          marks: 5,
+          subject: 'Astronomy',
+          topic: 'Planets',
+          difficulty: 'EASY',
+          options: [
+            { id: 'a0000000-0000-0000-0000-000000000309', label: 'A', text: 'Venus', isCorrect: false },
+            { id: 'a0000000-0000-0000-0000-000000000310', label: 'B', text: 'Mars', isCorrect: true },
+            { id: 'a0000000-0000-0000-0000-000000000311', label: 'C', text: 'Jupiter', isCorrect: false },
+            { id: 'a0000000-0000-0000-0000-000000000312', label: 'D', text: 'Saturn', isCorrect: false },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'b0000000-0000-0000-0000-000000000103',
+      institutionId: INSTITUTION_B_ID,
+      teacherId: USER_TEACHER_B_ID,
+      title: 'Beacon Physics Diagnostic (Draft)',
+      status: 'DRAFT',
+      durationMinutes: 30,
+      totalMarks: 5,
+      negativeMarking: 0,
+      instructions: 'Choose exactly one answer.',
+      startsAt: null,
+      endsAt: null,
+      publishedAt: null,
+      questionId: 'b0000000-0000-0000-0000-000000000204',
+      text: 'What is the acceleration due to gravity on Earth?',
+      subject: 'Physics',
+      topic: 'Mechanics',
+      options: [
+        { id: 'b0000000-0000-0000-0000-000000000313', label: 'A', text: '9.8 m/s²', isCorrect: true },
+        { id: 'b0000000-0000-0000-0000-000000000314', label: 'B', text: '8.9 m/s²', isCorrect: false },
+        { id: 'b0000000-0000-0000-0000-000000000315', label: 'C', text: '10.5 m/s²', isCorrect: false },
+        { id: 'b0000000-0000-0000-0000-000000000316', label: 'D', text: '7.2 m/s²', isCorrect: false },
+      ],
+    },
+  ];
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const exam of seedExams) {
+      const inserted = await client.query(`
+        INSERT INTO exams (
+          id, institution_id, created_by, title, instructions,
+          duration_minutes, total_marks, negative_marking, starts_at, ends_at, status, published_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (id) DO NOTHING
+        RETURNING id;
+      `, [
+        exam.id,
+        exam.institutionId,
+        exam.teacherId,
+        exam.title,
+        exam.instructions,
+        exam.durationMinutes,
+        exam.totalMarks,
+        exam.negativeMarking,
+        exam.startsAt,
+        exam.endsAt,
+        exam.status,
+        exam.publishedAt,
+      ]);
+
+      if (inserted.rowCount === 0) continue;
+
+      if ('questions' in exam && exam.questions) {
+        for (const q of exam.questions) {
+          await client.query(`
+            INSERT INTO questions (
+              id, institution_id, exam_id, text, position, marks, subject, topic, difficulty
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
+          `, [q.id, exam.institutionId, exam.id, q.text, q.position, q.marks, q.subject, q.topic, q.difficulty]);
+
+          for (const opt of q.options) {
+            await client.query(`
+              INSERT INTO question_options (id, institution_id, question_id, label, text, is_correct)
+              VALUES ($1, $2, $3, $4, $5, $6);
+            `, [opt.id, exam.institutionId, q.id, opt.label, opt.text, opt.isCorrect]);
+          }
+        }
+      } else if ('options' in exam && exam.options) {
+        await client.query(`
+          INSERT INTO questions (
+            id, institution_id, exam_id, text, position, marks, subject, topic, difficulty
+          ) VALUES ($1, $2, $3, $4, 1, 5, $5, $6, 'EASY');
+        `, [exam.questionId, exam.institutionId, exam.id, exam.text, exam.subject, exam.topic]);
+
+        for (const opt of exam.options) {
+          await client.query(`
+            INSERT INTO question_options (id, institution_id, question_id, label, text, is_correct)
+            VALUES ($1, $2, $3, $4, $5, $6);
+          `, [opt.id, exam.institutionId, exam.questionId, opt.label, opt.text, opt.isCorrect]);
+        }
+      }
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
   }
 }

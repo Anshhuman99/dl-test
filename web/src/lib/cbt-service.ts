@@ -1,0 +1,1276 @@
+import { NextResponse } from 'next/server';
+import { getDatabasePool } from './db';
+import type {
+  ExamDetail,
+  ExamInput,
+  ExamSummary,
+  QuestionDetail,
+  QuestionInput,
+  StudentExamSummary,
+  StudentCbtQuestion,
+  AttemptDetail,
+  SaveAnswerInput,
+  EvaluationResult,
+  TeacherSubmissionSummary,
+  StudentSavedAnswer,
+  OptionLabel,
+} from './exam-types';
+import { validateExamInput, validateQuestionInput, validatePublish } from './exam-validation';
+
+export class ServiceError extends Error {
+  constructor(message: string, public status: number = 400) {
+    super(message);
+    this.name = 'ServiceError';
+  }
+}
+
+export function handleApiError(err: unknown, defaultStatus: number = 500) {
+  const status = err instanceof ServiceError ? err.status : defaultStatus;
+  const message = err instanceof Error ? err.message : 'Operation failed';
+  return NextResponse.json({ error: message }, { status });
+}
+
+// Helper to map DB row to ExamSummary
+interface ExamRow {
+  id: string;
+  institution_id: string;
+  created_by: string;
+  title: string;
+  instructions: string;
+  duration_minutes: number;
+  total_marks: string | number;
+  negative_marking: string | number;
+  starts_at: Date | string | null;
+  ends_at: Date | string | null;
+  status: 'DRAFT' | 'PUBLISHED';
+  question_count?: string | number;
+  created_at: Date | string;
+  updated_at: Date | string;
+  published_at: Date | string | null;
+}
+
+function mapExamRow(row: ExamRow): ExamSummary {
+  return {
+    id: row.id,
+    institutionId: row.institution_id,
+    createdBy: row.created_by,
+    title: row.title,
+    instructions: row.instructions || '',
+    durationMinutes: Number(row.duration_minutes),
+    totalMarks: Number(row.total_marks),
+    negativeMarking: Number(row.negative_marking),
+    startsAt: row.starts_at ? new Date(row.starts_at).toISOString() : null,
+    endsAt: row.ends_at ? new Date(row.ends_at).toISOString() : null,
+    status: row.status,
+    questionCount: Number(row.question_count || 0),
+    createdAt: new Date(row.created_at).toISOString(),
+    updatedAt: new Date(row.updated_at).toISOString(),
+    publishedAt: row.published_at ? new Date(row.published_at).toISOString() : null,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// TEACHER / EXAM AUTHORING SERVICES (Phase 03)
+// -----------------------------------------------------------------------------
+
+export async function listTeacherExams(institutionId: string): Promise<ExamSummary[]> {
+  const pool = getDatabasePool();
+  const res = await pool.query(
+    `
+    SELECT 
+      e.*,
+      COUNT(q.id) AS question_count
+    FROM exams e
+    LEFT JOIN questions q ON q.exam_id = e.id AND q.institution_id = e.institution_id
+    WHERE e.institution_id = $1
+    GROUP BY e.id
+    ORDER BY e.created_at DESC
+  `,
+    [institutionId]
+  );
+
+  return res.rows.map(mapExamRow);
+}
+
+export async function getExamById(examId: string, institutionId: string): Promise<ExamDetail | null> {
+  const pool = getDatabasePool();
+
+  const examRes = await pool.query(
+    `
+    SELECT 
+      e.*,
+      COUNT(q.id) AS question_count
+    FROM exams e
+    LEFT JOIN questions q ON q.exam_id = e.id AND q.institution_id = e.institution_id
+    WHERE e.id = $1 AND e.institution_id = $2
+    GROUP BY e.id
+  `,
+    [examId, institutionId]
+  );
+
+  if (examRes.rows.length === 0) {
+    return null;
+  }
+
+  const examSummary = mapExamRow(examRes.rows[0]);
+
+  // Fetch questions
+  const qRes = await pool.query(
+    `
+    SELECT *
+    FROM questions
+    WHERE exam_id = $1 AND institution_id = $2
+    ORDER BY position ASC
+  `,
+    [examId, institutionId]
+  );
+
+  // Fetch options
+  const optRes = await pool.query(
+    `
+    SELECT qo.*
+    FROM question_options qo
+    JOIN questions q ON q.id = qo.question_id
+    WHERE q.exam_id = $1 AND qo.institution_id = $2
+    ORDER BY qo.label ASC
+  `,
+    [examId, institutionId]
+  );
+
+  const optionsByQuestionId = new Map<string, QuestionDetail['options']>();
+  for (const opt of optRes.rows) {
+    if (!optionsByQuestionId.has(opt.question_id)) {
+      optionsByQuestionId.set(opt.question_id, []);
+    }
+    optionsByQuestionId.get(opt.question_id)!.push({
+      id: opt.id,
+      label: opt.label,
+      text: opt.text,
+      isCorrect: Boolean(opt.is_correct),
+    });
+  }
+
+  const questions: QuestionDetail[] = qRes.rows.map((q) => ({
+    id: q.id,
+    position: Number(q.position),
+    text: q.text,
+    marks: Number(q.marks),
+    subject: q.subject,
+    topic: q.topic,
+    difficulty: q.difficulty,
+    options: optionsByQuestionId.get(q.id) || [],
+  }));
+
+  return {
+    ...examSummary,
+    questionCount: questions.length,
+    questions,
+  };
+}
+
+export async function createExam(
+  institutionId: string,
+  teacherId: string,
+  input: ExamInput
+): Promise<ExamDetail> {
+  const validation = validateExamInput(input);
+  if (!validation.valid) {
+    throw new ServiceError(validation.errors.join(' '), 400);
+  }
+
+  const pool = getDatabasePool();
+  const res = await pool.query(
+    `
+    INSERT INTO exams (
+      institution_id, created_by, title, instructions,
+      duration_minutes, total_marks, negative_marking, starts_at, ends_at, status
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'DRAFT')
+    RETURNING *
+  `,
+    [
+      institutionId,
+      teacherId,
+      input.title.trim(),
+      input.instructions || '',
+      input.durationMinutes,
+      input.totalMarks,
+      input.negativeMarking,
+      input.startsAt,
+      input.endsAt,
+    ]
+  );
+
+  const summary = mapExamRow(res.rows[0]);
+  return {
+    ...summary,
+    questionCount: 0,
+    questions: [],
+  };
+}
+
+export async function updateExam(
+  examId: string,
+  institutionId: string,
+  input: ExamInput
+): Promise<ExamDetail> {
+  const existing = await getExamById(examId, institutionId);
+  if (!existing) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  if (existing.status === 'PUBLISHED') {
+    throw new ServiceError('Published exams cannot be modified.', 400);
+  }
+
+  const validation = validateExamInput(input);
+  if (!validation.valid) {
+    throw new ServiceError(validation.errors.join(' '), 400);
+  }
+
+  const pool = getDatabasePool();
+  await pool.query(
+    `
+    UPDATE exams
+    SET 
+      title = $1,
+      instructions = $2,
+      duration_minutes = $3,
+      total_marks = $4,
+      negative_marking = $5,
+      starts_at = $6,
+      ends_at = $7,
+      updated_at = NOW()
+    WHERE id = $8 AND institution_id = $9
+  `,
+    [
+      input.title.trim(),
+      input.instructions || '',
+      input.durationMinutes,
+      input.totalMarks,
+      input.negativeMarking,
+      input.startsAt,
+      input.endsAt,
+      examId,
+      institutionId,
+    ]
+  );
+
+  const updated = await getExamById(examId, institutionId);
+  return updated!;
+}
+
+export async function deleteExam(examId: string, institutionId: string): Promise<void> {
+  const existing = await getExamById(examId, institutionId);
+  if (!existing) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  if (existing.status === 'PUBLISHED') {
+    throw new ServiceError('Published exams cannot be deleted.', 400);
+  }
+
+  const pool = getDatabasePool();
+  await pool.query('DELETE FROM exams WHERE id = $1 AND institution_id = $2', [examId, institutionId]);
+}
+
+export async function addQuestion(
+  examId: string,
+  institutionId: string,
+  input: QuestionInput
+): Promise<ExamDetail> {
+  const exam = await getExamById(examId, institutionId);
+  if (!exam) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  if (exam.status === 'PUBLISHED') {
+    throw new ServiceError('Cannot add questions to a published exam.', 400);
+  }
+
+  const validation = validateQuestionInput(input);
+  if (!validation.valid) {
+    throw new ServiceError(validation.errors.join(' '), 400);
+  }
+
+  const pool = getDatabasePool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // Get max position
+    const posRes = await client.query(
+      `
+      SELECT COALESCE(MAX(position), 0) + 1 AS next_pos
+      FROM questions
+      WHERE exam_id = $1 AND institution_id = $2
+    `,
+      [examId, institutionId]
+    );
+    const nextPos = Number(posRes.rows[0].next_pos);
+
+    // Insert question
+    const qRes = await client.query(
+      `
+      INSERT INTO questions (
+        institution_id, exam_id, text, position, marks, subject, topic, difficulty
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING id
+    `,
+      [
+        institutionId,
+        examId,
+        input.text.trim(),
+        nextPos,
+        input.marks,
+        input.subject?.trim() || null,
+        input.topic?.trim() || null,
+        input.difficulty || null,
+      ]
+    );
+    const questionId = qRes.rows[0].id;
+
+    // Insert options
+    for (const opt of input.options) {
+      await client.query(
+        `
+        INSERT INTO question_options (
+          institution_id, question_id, label, text, is_correct
+        ) VALUES ($1, $2, $3, $4, $5)
+      `,
+        [institutionId, questionId, opt.label, opt.text.trim(), Boolean(opt.isCorrect)]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  return (await getExamById(examId, institutionId))!;
+}
+
+export async function updateQuestion(
+  examId: string,
+  questionId: string,
+  institutionId: string,
+  input: QuestionInput
+): Promise<ExamDetail> {
+  const exam = await getExamById(examId, institutionId);
+  if (!exam) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  if (exam.status === 'PUBLISHED') {
+    throw new ServiceError('Cannot edit questions of a published exam.', 400);
+  }
+
+  const existingQ = exam.questions.find((q) => q.id === questionId);
+  if (!existingQ) {
+    throw new ServiceError('Question not found.', 404);
+  }
+
+  const validation = validateQuestionInput(input);
+  if (!validation.valid) {
+    throw new ServiceError(validation.errors.join(' '), 400);
+  }
+
+  const pool = getDatabasePool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    await client.query(
+      `
+      UPDATE questions
+      SET 
+        text = $1,
+        marks = $2,
+        subject = $3,
+        topic = $4,
+        difficulty = $5
+      WHERE id = $6 AND exam_id = $7 AND institution_id = $8
+    `,
+      [
+        input.text.trim(),
+        input.marks,
+        input.subject?.trim() || null,
+        input.topic?.trim() || null,
+        input.difficulty || null,
+        questionId,
+        examId,
+        institutionId,
+      ]
+    );
+
+    // Replace options
+    await client.query(
+      'DELETE FROM question_options WHERE question_id = $1 AND institution_id = $2',
+      [questionId, institutionId]
+    );
+
+    for (const opt of input.options) {
+      await client.query(
+        `
+        INSERT INTO question_options (
+          institution_id, question_id, label, text, is_correct
+        ) VALUES ($1, $2, $3, $4, $5)
+      `,
+        [institutionId, questionId, opt.label, opt.text.trim(), Boolean(opt.isCorrect)]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  return (await getExamById(examId, institutionId))!;
+}
+
+export async function removeQuestion(
+  examId: string,
+  questionId: string,
+  institutionId: string
+): Promise<ExamDetail> {
+  const exam = await getExamById(examId, institutionId);
+  if (!exam) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  if (exam.status === 'PUBLISHED') {
+    throw new ServiceError('Cannot remove questions from a published exam.', 400);
+  }
+
+  const existingQ = exam.questions.find((q) => q.id === questionId);
+  if (!existingQ) {
+    throw new ServiceError('Question not found.', 404);
+  }
+
+  const pool = getDatabasePool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // Delete target question
+    await client.query(
+      'DELETE FROM questions WHERE id = $1 AND exam_id = $2 AND institution_id = $3',
+      [questionId, examId, institutionId]
+    );
+
+    // Renumber remaining questions sequentially
+    const remaining = await client.query(
+      `
+      SELECT id 
+      FROM questions 
+      WHERE exam_id = $1 AND institution_id = $2
+      ORDER BY position ASC
+    `,
+      [examId, institutionId]
+    );
+
+    for (let i = 0; i < remaining.rows.length; i++) {
+      await client.query(
+        'UPDATE questions SET position = $1 WHERE id = $2',
+        [i + 1, remaining.rows[i].id]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  return (await getExamById(examId, institutionId))!;
+}
+
+export async function reorderQuestions(
+  examId: string,
+  institutionId: string,
+  questionIds: string[]
+): Promise<ExamDetail> {
+  const exam = await getExamById(examId, institutionId);
+  if (!exam) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  if (exam.status === 'PUBLISHED') {
+    throw new ServiceError('Cannot reorder questions in a published exam.', 400);
+  }
+
+  if (exam.questions.length !== questionIds.length) {
+    throw new ServiceError('Reorder list must contain all questions of the exam.', 400);
+  }
+
+  const existingIds = new Set(exam.questions.map((q) => q.id));
+  for (const id of questionIds) {
+    if (!existingIds.has(id)) {
+      throw new ServiceError(`Question ${id} does not belong to this exam.`, 400);
+    }
+  }
+
+  const pool = getDatabasePool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // Temporarily shift positions by +10000 to avoid unique constraint collisions while satisfying position > 0
+    for (let i = 0; i < questionIds.length; i++) {
+      await client.query(
+        'UPDATE questions SET position = $1 WHERE id = $2 AND exam_id = $3 AND institution_id = $4',
+        [10000 + i + 1, questionIds[i], examId, institutionId]
+      );
+    }
+
+    // Now set final sequential positions
+    for (let i = 0; i < questionIds.length; i++) {
+      await client.query(
+        'UPDATE questions SET position = $1 WHERE id = $2 AND exam_id = $3 AND institution_id = $4',
+        [i + 1, questionIds[i], examId, institutionId]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  return (await getExamById(examId, institutionId))!;
+}
+
+export async function publishExam(examId: string, institutionId: string): Promise<ExamDetail> {
+  const exam = await getExamById(examId, institutionId);
+  if (!exam) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  const publishCheck = validatePublish(exam);
+  if (!publishCheck.canPublish) {
+    throw new ServiceError(publishCheck.reasons.join(' '), 400);
+  }
+
+  const pool = getDatabasePool();
+  await pool.query(
+    `
+    UPDATE exams
+    SET 
+      status = 'PUBLISHED',
+      published_at = NOW(),
+      updated_at = NOW()
+    WHERE id = $1 AND institution_id = $2
+  `,
+    [examId, institutionId]
+  );
+
+  return (await getExamById(examId, institutionId))!;
+}
+
+// -----------------------------------------------------------------------------
+// STUDENT CBT ENGINE SERVICES (Phase 04)
+// -----------------------------------------------------------------------------
+
+export async function listStudentAvailableExams(
+  institutionId: string,
+  studentId: string
+): Promise<StudentExamSummary[]> {
+  const pool = getDatabasePool();
+
+  const res = await pool.query(
+    `
+    SELECT 
+      e.id,
+      e.title,
+      e.instructions,
+      e.duration_minutes,
+      e.total_marks,
+      e.negative_marking,
+      e.starts_at,
+      e.ends_at,
+      ea.id AS attempt_id,
+      ea.status AS attempt_status,
+      ea.score AS attempt_score
+    FROM exams e
+    LEFT JOIN exam_attempts ea 
+      ON ea.exam_id = e.id 
+      AND ea.student_id = $2 
+      AND ea.institution_id = e.institution_id
+    WHERE e.institution_id = $1 
+      AND e.status = 'PUBLISHED'
+    ORDER BY e.starts_at ASC NULLS LAST, e.created_at DESC
+  `,
+    [institutionId, studentId]
+  );
+
+  const now = Date.now();
+
+  return res.rows.map((row) => {
+    const startsAt = row.starts_at ? new Date(row.starts_at).toISOString() : '';
+    const endsAt = row.ends_at ? new Date(row.ends_at).toISOString() : '';
+    const startTime = row.starts_at ? new Date(row.starts_at).getTime() : 0;
+    const endTime = row.ends_at ? new Date(row.ends_at).getTime() : Infinity;
+
+    let scheduleStatus: 'UPCOMING' | 'ACTIVE' | 'ENDED' = 'ACTIVE';
+    if (now < startTime) {
+      scheduleStatus = 'UPCOMING';
+    } else if (now > endTime) {
+      scheduleStatus = 'ENDED';
+    }
+
+    return {
+      id: row.id,
+      title: row.title,
+      instructions: row.instructions || '',
+      durationMinutes: Number(row.duration_minutes),
+      totalMarks: Number(row.total_marks),
+      negativeMarking: Number(row.negative_marking),
+      startsAt,
+      endsAt,
+      status: scheduleStatus,
+      attemptStatus: row.attempt_status || null,
+      attemptId: row.attempt_id || null,
+      score: row.attempt_score !== null && row.attempt_score !== undefined ? Number(row.attempt_score) : null,
+    };
+  });
+}
+
+export async function getStudentExamOverview(
+  examId: string,
+  institutionId: string
+): Promise<{
+  id: string;
+  title: string;
+  instructions: string;
+  durationMinutes: number;
+  totalMarks: number;
+  negativeMarking: number;
+  startsAt: string;
+  endsAt: string;
+  questionCount: number;
+} | null> {
+  const pool = getDatabasePool();
+  const res = await pool.query(
+    `
+    SELECT 
+      e.id,
+      e.title,
+      e.instructions,
+      e.duration_minutes,
+      e.total_marks,
+      e.negative_marking,
+      e.starts_at,
+      e.ends_at,
+      COUNT(q.id) AS question_count
+    FROM exams e
+    LEFT JOIN questions q ON q.exam_id = e.id AND q.institution_id = e.institution_id
+    WHERE e.id = $1 AND e.institution_id = $2 AND e.status = 'PUBLISHED'
+    GROUP BY e.id
+  `,
+    [examId, institutionId]
+  );
+
+  if (res.rows.length === 0) {
+    return null;
+  }
+
+  const row = res.rows[0];
+  return {
+    id: row.id,
+    title: row.title,
+    instructions: row.instructions || '',
+    durationMinutes: Number(row.duration_minutes),
+    totalMarks: Number(row.total_marks),
+    negativeMarking: Number(row.negative_marking),
+    startsAt: row.starts_at ? new Date(row.starts_at).toISOString() : '',
+    endsAt: row.ends_at ? new Date(row.ends_at).toISOString() : '',
+    questionCount: Number(row.question_count),
+  };
+}
+
+export async function startOrResumeAttempt(
+  examId: string,
+  institutionId: string,
+  studentId: string
+): Promise<AttemptDetail> {
+  const pool = getDatabasePool();
+
+  // 1. Verify exam exists and is PUBLISHED
+  const examRes = await pool.query(
+    `
+    SELECT *
+    FROM exams
+    WHERE id = $1 AND institution_id = $2 AND status = 'PUBLISHED'
+  `,
+    [examId, institutionId]
+  );
+
+  if (examRes.rows.length === 0) {
+    throw new ServiceError('Exam not found or not published.', 404);
+  }
+
+  const exam = examRes.rows[0];
+  const now = new Date();
+
+  // 2. Schedule window check
+  if (exam.starts_at && new Date(exam.starts_at) > now) {
+    throw new ServiceError('This examination has not started yet.', 400);
+  }
+
+  if (exam.ends_at && new Date(exam.ends_at) < now) {
+    throw new ServiceError('This examination schedule window has ended.', 400);
+  }
+
+  // 3. Check for existing attempt
+  const existingAttemptRes = await pool.query(
+    `
+    SELECT *
+    FROM exam_attempts
+    WHERE exam_id = $1 AND student_id = $2 AND institution_id = $3
+  `,
+    [examId, studentId, institutionId]
+  );
+
+  let attemptId: string;
+
+  if (existingAttemptRes.rows.length > 0) {
+    const existing = existingAttemptRes.rows[0];
+    attemptId = existing.id;
+
+    // Check if expired while in-progress
+    if (existing.status === 'IN_PROGRESS' && new Date(existing.expires_at) < now) {
+      // Auto-submit expired attempt
+      await submitExamAttempt(attemptId, institutionId, studentId);
+    }
+  } else {
+    // Calculate expires_at: LEAST(now + duration, exam.ends_at)
+    const durationMs = Number(exam.duration_minutes) * 60 * 1000;
+    const durationExpiry = new Date(now.getTime() + durationMs);
+    let finalExpiry = durationExpiry;
+
+    if (exam.ends_at) {
+      const windowEnd = new Date(exam.ends_at);
+      if (windowEnd < durationExpiry) {
+        finalExpiry = windowEnd;
+      }
+    }
+
+    const insertAttempt = await pool.query(
+      `
+      INSERT INTO exam_attempts (
+        institution_id, exam_id, student_id, status, started_at, expires_at, total_marks
+      ) VALUES ($1, $2, $3, 'IN_PROGRESS', $4, $5, $6)
+      RETURNING id
+    `,
+      [institutionId, examId, studentId, now.toISOString(), finalExpiry.toISOString(), exam.total_marks]
+    );
+
+    attemptId = insertAttempt.rows[0].id;
+  }
+
+  return await getAttemptState(attemptId, institutionId, studentId);
+}
+
+export async function getAttemptState(
+  attemptId: string,
+  institutionId: string,
+  studentId: string
+): Promise<AttemptDetail> {
+  const pool = getDatabasePool();
+
+  const attemptRes = await pool.query(
+    `
+    SELECT 
+      ea.*,
+      e.title AS exam_title,
+      e.instructions AS exam_instructions,
+      e.duration_minutes AS exam_duration,
+      e.total_marks AS exam_total_marks,
+      e.negative_marking AS exam_negative_marking
+    FROM exam_attempts ea
+    JOIN exams e ON e.id = ea.exam_id
+    WHERE ea.id = $1 AND ea.institution_id = $2 AND ea.student_id = $3
+  `,
+    [attemptId, institutionId, studentId]
+  );
+
+  if (attemptRes.rows.length === 0) {
+    throw new ServiceError('Attempt not found.', 404);
+  }
+
+  const attempt = attemptRes.rows[0];
+  const now = Date.now();
+  const expiresAtMs = new Date(attempt.expires_at).getTime();
+
+  // If in progress and time has passed, auto-submit
+  if (attempt.status === 'IN_PROGRESS' && now >= expiresAtMs) {
+    await submitExamAttempt(attemptId, institutionId, studentId);
+    // Reload updated record
+    const reloaded = await pool.query('SELECT * FROM exam_attempts WHERE id = $1', [attemptId]);
+    attempt.status = reloaded.rows[0].status;
+    attempt.submitted_at = reloaded.rows[0].submitted_at;
+    attempt.score = reloaded.rows[0].score;
+  }
+
+  const remainingSeconds = Math.max(0, Math.floor((expiresAtMs - Date.now()) / 1000));
+
+  // Fetch exam questions
+  const qRes = await pool.query(
+    `
+    SELECT id, position, text, marks, subject, topic
+    FROM questions
+    WHERE exam_id = $1 AND institution_id = $2
+    ORDER BY position ASC
+  `,
+    [attempt.exam_id, institutionId]
+  );
+
+  // Fetch question options — CRITICAL SECURITY: DO NOT SELECT is_correct!
+  const optRes = await pool.query(
+    `
+    SELECT qo.id, qo.question_id, qo.label, qo.text
+    FROM question_options qo
+    JOIN questions q ON q.id = qo.question_id
+    WHERE q.exam_id = $1 AND qo.institution_id = $2
+    ORDER BY qo.label ASC
+  `,
+    [attempt.exam_id, institutionId]
+  );
+
+  const optionsMap = new Map<string, StudentCbtQuestion['options']>();
+  for (const opt of optRes.rows) {
+    if (!optionsMap.has(opt.question_id)) {
+      optionsMap.set(opt.question_id, []);
+    }
+    optionsMap.get(opt.question_id)!.push({
+      id: opt.id,
+      label: opt.label,
+      text: opt.text,
+    });
+  }
+
+  const questions: StudentCbtQuestion[] = qRes.rows.map((q) => ({
+    id: q.id,
+    position: Number(q.position),
+    text: q.text,
+    marks: Number(q.marks),
+    subject: q.subject,
+    topic: q.topic,
+    options: optionsMap.get(q.id) || [],
+  }));
+
+  // Fetch student saved answers
+  const ansRes = await pool.query(
+    `
+    SELECT question_id, selected_option_id, selected_label, is_flagged
+    FROM student_answers
+    WHERE attempt_id = $1 AND institution_id = $2
+  `,
+    [attemptId, institutionId]
+  );
+
+  const answers: Record<string, StudentSavedAnswer> = {};
+  for (const a of ansRes.rows) {
+    answers[a.question_id] = {
+      questionId: a.question_id,
+      selectedOptionId: a.selected_option_id,
+      selectedLabel: a.selected_label,
+      isFlagged: Boolean(a.is_flagged),
+    };
+  }
+
+  return {
+    id: attempt.id,
+    examId: attempt.exam_id,
+    examTitle: attempt.exam_title,
+    instructions: attempt.exam_instructions,
+    durationMinutes: Number(attempt.exam_duration),
+    totalMarks: Number(attempt.exam_total_marks),
+    negativeMarking: Number(attempt.exam_negative_marking),
+    status: attempt.status,
+    startedAt: new Date(attempt.started_at).toISOString(),
+    expiresAt: new Date(attempt.expires_at).toISOString(),
+    submittedAt: attempt.submitted_at ? new Date(attempt.submitted_at).toISOString() : null,
+    remainingSeconds: attempt.status === 'IN_PROGRESS' ? remainingSeconds : 0,
+    questions,
+    answers,
+    score: attempt.score !== null && attempt.score !== undefined ? Number(attempt.score) : null,
+  };
+}
+
+export async function saveStudentAnswer(
+  attemptId: string,
+  institutionId: string,
+  studentId: string,
+  input: SaveAnswerInput
+): Promise<StudentSavedAnswer> {
+  const pool = getDatabasePool();
+
+  // 1. Validate attempt status & expiry
+  const attemptRes = await pool.query(
+    `
+    SELECT *
+    FROM exam_attempts
+    WHERE id = $1 AND institution_id = $2 AND student_id = $3
+  `,
+    [attemptId, institutionId, studentId]
+  );
+
+  if (attemptRes.rows.length === 0) {
+    throw new ServiceError('Attempt not found.', 404);
+  }
+
+  const attempt = attemptRes.rows[0];
+
+  if (attempt.status !== 'IN_PROGRESS') {
+    throw new ServiceError('Cannot modify answers on a submitted or expired exam.', 403);
+  }
+
+  if (Date.now() > new Date(attempt.expires_at).getTime()) {
+    // Expired, submit and reject
+    await submitExamAttempt(attemptId, institutionId, studentId);
+    throw new ServiceError('Examination time has expired. Exam submitted automatically.', 403);
+  }
+
+  // 2. Validate question belongs to this exam
+  const qRes = await pool.query(
+    `
+    SELECT id 
+    FROM questions 
+    WHERE id = $1 AND exam_id = $2 AND institution_id = $3
+  `,
+    [input.questionId, attempt.exam_id, institutionId]
+  );
+
+  if (qRes.rows.length === 0) {
+    throw new ServiceError('Invalid question for this exam.', 400);
+  }
+
+  // 3. If selectedOptionId is provided, validate it belongs to this question
+  let selectedLabel: string | null = null;
+  if (input.selectedOptionId) {
+    const optRes = await pool.query(
+      `
+      SELECT label
+      FROM question_options
+      WHERE id = $1 AND question_id = $2 AND institution_id = $3
+    `,
+      [input.selectedOptionId, input.questionId, institutionId]
+    );
+
+    if (optRes.rows.length === 0) {
+      throw new ServiceError('Invalid option for this question.', 400);
+    }
+    selectedLabel = optRes.rows[0].label;
+  }
+
+  const isFlagged = Boolean(input.isFlagged);
+
+  // 4. Upsert student answer
+  await pool.query(
+    `
+    INSERT INTO student_answers (
+      institution_id, attempt_id, question_id, selected_option_id, selected_label, is_flagged, answered_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, NOW())
+    ON CONFLICT (attempt_id, question_id) DO UPDATE SET
+      selected_option_id = EXCLUDED.selected_option_id,
+      selected_label = EXCLUDED.selected_label,
+      is_flagged = EXCLUDED.is_flagged,
+      answered_at = NOW()
+  `,
+    [institutionId, attemptId, input.questionId, input.selectedOptionId || null, selectedLabel, isFlagged]
+  );
+
+  return {
+    questionId: input.questionId,
+    selectedOptionId: input.selectedOptionId || null,
+    selectedLabel: (selectedLabel as OptionLabel) || null,
+    isFlagged,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// EVALUATION & SUBMISSION SERVICES (Phase 05)
+// -----------------------------------------------------------------------------
+
+export async function submitExamAttempt(
+  attemptId: string,
+  institutionId: string,
+  studentId?: string
+): Promise<EvaluationResult> {
+  const pool = getDatabasePool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // 1. Lock attempt row
+    let lockQuery = `
+      SELECT ea.*, e.title AS exam_title, e.total_marks AS exam_total_marks, e.negative_marking
+      FROM exam_attempts ea
+      JOIN exams e ON e.id = ea.exam_id
+      WHERE ea.id = $1 AND ea.institution_id = $2
+      FOR UPDATE
+    `;
+    const params: unknown[] = [attemptId, institutionId];
+
+    if (studentId) {
+      lockQuery = `
+        SELECT ea.*, e.title AS exam_title, e.total_marks AS exam_total_marks, e.negative_marking
+        FROM exam_attempts ea
+        JOIN exams e ON e.id = ea.exam_id
+        WHERE ea.id = $1 AND ea.institution_id = $2 AND ea.student_id = $3
+        FOR UPDATE
+      `;
+      params.push(studentId);
+    }
+
+    const lockRes = await client.query(lockQuery, params);
+    if (lockRes.rows.length === 0) {
+      throw new ServiceError('Attempt not found.', 404);
+    }
+
+    const attempt = lockRes.rows[0];
+
+    // If already submitted, return idempotent result
+    if (attempt.status === 'SUBMITTED') {
+      await client.query('COMMIT');
+      const totalMarks = Number(attempt.total_marks);
+      const score = Number(attempt.score);
+      const percentage = totalMarks > 0 ? Math.round((score / totalMarks) * 100 * 100) / 100 : 0;
+
+      return {
+        attemptId: attempt.id,
+        examId: attempt.exam_id,
+        examTitle: attempt.exam_title,
+        status: 'SUBMITTED',
+        score,
+        totalMarks,
+        percentage,
+        correctCount: Number(attempt.correct_count),
+        incorrectCount: Number(attempt.incorrect_count),
+        unansweredCount: Number(attempt.unanswered_count),
+        submittedAt: new Date(attempt.submitted_at).toISOString(),
+      };
+    }
+
+    // 2. Fetch all questions with marks and correct option IDs
+    const questionsRes = await client.query(
+      `
+      SELECT 
+        q.id AS question_id,
+        q.marks,
+        qo.id AS correct_option_id
+      FROM questions q
+      JOIN question_options qo ON qo.question_id = q.id AND qo.is_correct = TRUE
+      WHERE q.exam_id = $1 AND q.institution_id = $2
+    `,
+      [attempt.exam_id, institutionId]
+    );
+
+    // 3. Fetch all student answers for this attempt
+    const answersRes = await client.query(
+      `
+      SELECT question_id, selected_option_id
+      FROM student_answers
+      WHERE attempt_id = $1 AND institution_id = $2
+    `,
+      [attemptId, institutionId]
+    );
+
+    const answersMap = new Map<string, string | null>();
+    for (const a of answersRes.rows) {
+      answersMap.set(a.question_id, a.selected_option_id);
+    }
+
+    // 4. Compute score deterministically
+    const negativeMarking = Number(attempt.negative_marking || 0);
+    let totalScore = 0;
+    let correctCount = 0;
+    let incorrectCount = 0;
+    let unansweredCount = 0;
+
+    for (const q of questionsRes.rows) {
+      const qMarks = Number(q.marks);
+      const selectedOpt = answersMap.get(q.question_id);
+
+      if (!selectedOpt) {
+        unansweredCount += 1;
+      } else if (selectedOpt === q.correct_option_id) {
+        correctCount += 1;
+        totalScore += qMarks;
+      } else {
+        incorrectCount += 1;
+        totalScore -= negativeMarking;
+      }
+    }
+
+    // Clamp score to minimum 0 if desired or allow exact
+    const finalScore = Math.max(0, Math.round(totalScore * 100) / 100);
+    const totalMarks = Number(attempt.exam_total_marks);
+    const percentage = totalMarks > 0 ? Math.round((finalScore / totalMarks) * 100 * 100) / 100 : 0;
+    const submittedAt = new Date().toISOString();
+
+    // 5. Update attempt record
+    await client.query(
+      `
+      UPDATE exam_attempts
+      SET 
+        status = 'SUBMITTED',
+        submitted_at = $1,
+        score = $2,
+        total_marks = $3,
+        correct_count = $4,
+        incorrect_count = $5,
+        unanswered_count = $6,
+        updated_at = NOW()
+      WHERE id = $7
+    `,
+      [submittedAt, finalScore, totalMarks, correctCount, incorrectCount, unansweredCount, attemptId]
+    );
+
+    await client.query('COMMIT');
+
+    return {
+      attemptId,
+      examId: attempt.exam_id,
+      examTitle: attempt.exam_title,
+      status: 'SUBMITTED',
+      score: finalScore,
+      totalMarks,
+      percentage,
+      correctCount,
+      incorrectCount,
+      unansweredCount,
+      submittedAt,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getAttemptResult(
+  attemptId: string,
+  institutionId: string,
+  studentId: string
+): Promise<EvaluationResult> {
+  const pool = getDatabasePool();
+
+  const res = await pool.query(
+    `
+    SELECT 
+      ea.*,
+      e.title AS exam_title
+    FROM exam_attempts ea
+    JOIN exams e ON e.id = ea.exam_id
+    WHERE ea.id = $1 AND ea.institution_id = $2 AND ea.student_id = $3
+  `,
+    [attemptId, institutionId, studentId]
+  );
+
+  if (res.rows.length === 0) {
+    throw new ServiceError('Attempt not found.', 404);
+  }
+
+  const attempt = res.rows[0];
+
+  if (attempt.status !== 'SUBMITTED') {
+    throw new ServiceError('This examination attempt has not been submitted yet.', 400);
+  }
+
+  const score = Number(attempt.score);
+  const totalMarks = Number(attempt.total_marks);
+  const percentage = totalMarks > 0 ? Math.round((score / totalMarks) * 100 * 100) / 100 : 0;
+
+  return {
+    attemptId: attempt.id,
+    examId: attempt.exam_id,
+    examTitle: attempt.exam_title,
+    status: attempt.status,
+    score,
+    totalMarks,
+    percentage,
+    correctCount: Number(attempt.correct_count),
+    incorrectCount: Number(attempt.incorrect_count),
+    unansweredCount: Number(attempt.unanswered_count),
+    submittedAt: new Date(attempt.submitted_at).toISOString(),
+  };
+}
+
+export async function listExamSubmissions(
+  examId: string,
+  institutionId: string
+): Promise<{ examTitle: string; totalMarks: number; submissions: TeacherSubmissionSummary[] }> {
+  const pool = getDatabasePool();
+
+  const examRes = await pool.query(
+    `SELECT title, total_marks FROM exams WHERE id = $1 AND institution_id = $2`,
+    [examId, institutionId]
+  );
+
+  if (examRes.rows.length === 0) {
+    throw new ServiceError('Exam not found.', 404);
+  }
+
+  const exam = examRes.rows[0];
+
+  const subRes = await pool.query(
+    `
+    SELECT 
+      ea.id AS attempt_id,
+      ea.student_id,
+      u.name AS student_name,
+      u.email AS student_email,
+      ea.status,
+      ea.started_at,
+      ea.submitted_at,
+      ea.score,
+      ea.total_marks,
+      ea.correct_count,
+      ea.incorrect_count,
+      ea.unanswered_count
+    FROM exam_attempts ea
+    JOIN users u ON u.id = ea.student_id
+    WHERE ea.exam_id = $1 AND ea.institution_id = $2
+    ORDER BY ea.submitted_at DESC NULLS LAST, ea.started_at DESC
+  `,
+    [examId, institutionId]
+  );
+
+  const submissions: TeacherSubmissionSummary[] = subRes.rows.map((row) => ({
+    attemptId: row.attempt_id,
+    studentId: row.student_id,
+    studentName: row.student_name,
+    studentEmail: row.student_email,
+    status: row.status,
+    startedAt: new Date(row.started_at).toISOString(),
+    submittedAt: row.submitted_at ? new Date(row.submitted_at).toISOString() : null,
+    score: row.score !== null ? Number(row.score) : null,
+    totalMarks: Number(row.total_marks),
+    correctCount: Number(row.correct_count),
+    incorrectCount: Number(row.incorrect_count),
+    unansweredCount: Number(row.unanswered_count),
+  }));
+
+  return {
+    examTitle: exam.title,
+    totalMarks: Number(exam.total_marks),
+    submissions,
+  };
+}
