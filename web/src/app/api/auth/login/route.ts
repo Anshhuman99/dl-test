@@ -8,11 +8,35 @@ import {
   SafeUser,
   Role,
 } from '@/lib/auth';
+import { getRateLimiter } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: Request) {
   try {
+    // 1. Rate Limiting Check (10 attempts per minute per IP / client key)
+    const clientIp = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 
+                     request.headers.get('x-real-ip') || 
+                     '127.0.0.1';
+    const rateLimiter = getRateLimiter();
+    const rateLimitResult = rateLimiter.check(`login:${clientIp}`, 10, 60000);
+
+    if (!rateLimitResult.allowed) {
+      const retryAfterSec = Math.ceil(rateLimitResult.resetMs / 1000);
+      return NextResponse.json(
+        { error: 'Too many login attempts. Please try again later.' },
+        { 
+          status: 429,
+          headers: {
+            'Retry-After': String(retryAfterSec),
+            'X-RateLimit-Limit': String(rateLimitResult.limit),
+            'X-RateLimit-Remaining': '0',
+            'X-RateLimit-Reset': String(retryAfterSec),
+          }
+        }
+      );
+    }
+
     const body = await request.json();
     const { email, password } = body;
 
@@ -34,6 +58,7 @@ export async function POST(request: Request) {
          u.name, 
          u.password_hash, 
          u.role, 
+         u.status,
          u.created_at,
          i.name AS institution_name,
          i.slug AS institution_slug
@@ -51,6 +76,15 @@ export async function POST(request: Request) {
     }
 
     const userRow = result.rows[0];
+
+    // Check account status if present
+    if (userRow.status && userRow.status !== 'ACTIVE') {
+      return NextResponse.json(
+        { error: 'Account is not active. Please contact administrator.' },
+        { status: 403 }
+      );
+    }
+
     const passwordValid = await verifyPassword(password, userRow.password_hash);
 
     if (!passwordValid) {
@@ -59,6 +93,9 @@ export async function POST(request: Request) {
         { status: 401 }
       );
     }
+
+    // Reset rate limiter on successful authentication
+    rateLimiter.reset(`login:${clientIp}`);
 
     // Create secure server-side session
     const token = await createSession(userRow.id);

@@ -1,0 +1,67 @@
+version: '3.8'
+
+services:
+  # 1. Primary PostgreSQL Relational Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: ditest-postgres
+    restart: always
+    environment:
+      POSTGRES_DB: di_test
+      POSTGRES_USER: ditest_user
+      POSTGRES_PASSWORD: ditest_production_secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
+      - ./database/migrations:/docker-entrypoint-initdb.d/migrations
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ditest_user -d di_test"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 2. Face Verification Microservice (Python)
+  face-service:
+    build:
+      context: ./face-service
+      dockerfile: Dockerfile
+    container_name: ditest-face-service
+    restart: always
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8000/health\")'"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # 3. DI Test Web Platform (Next.js Application)
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ditest-web
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      face-service:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgresql://ditest_user:ditest_production_secret@postgres:5432/di_test
+      DB_POOL_MAX: 30
+      DB_POOL_MIN: 5
+      DB_IDLE_TIMEOUT_MS: 30000
+      DB_CONNECTION_TIMEOUT_MS: 5000
+      FACE_SERVICE_URL: http://face-service:8000
+      SESSION_EXPIRY_HOURS: 8
+
+volumes:
+  pgdata:
+    driver: local

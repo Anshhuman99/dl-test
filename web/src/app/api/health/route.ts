@@ -1,24 +1,12 @@
-import { NextResponse } from 'next/server';
-import { checkDatabaseHealth, getDatabasePool } from '@/lib/db';
+import { NextRequest, NextResponse } from 'next/server';
+import { checkDatabaseHealth, getDatabasePool, getPoolMetrics } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
-  const dbHealth = await checkDatabaseHealth();
+export async function GET(req?: NextRequest) {
+  const searchParams = req?.url ? new URL(req.url).searchParams : new URLSearchParams();
+  const probe = searchParams.get('probe');
   const timestamp = new Date().toISOString();
-
-  let poolMetrics = { totalCount: 0, idleCount: 0, waitingCount: 0 };
-  try {
-    const pool = getDatabasePool();
-    poolMetrics = {
-      totalCount: pool.totalCount,
-      idleCount: pool.idleCount,
-      waitingCount: pool.waitingCount,
-    };
-  } catch {
-    // Ignore pool lookup failure during mock
-  }
-
   const mem = process.memoryUsage();
   const systemMetrics = {
     heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
@@ -27,42 +15,59 @@ export async function GET() {
     uptimeSec: Math.round(process.uptime()),
   };
 
-  if (dbHealth.healthy) {
-    return NextResponse.json(
-      {
-        status: 'ok',
-        timestamp,
-        application: 'DI Test',
-        phase: '01-foundation',
-        version: '0.3.0',
-        database: {
-          status: 'connected',
-          query: dbHealth.query,
-          result: dbHealth.result,
-          latencyMs: dbHealth.latencyMs,
-        },
-        pool: poolMetrics,
-        system: systemMetrics,
-      },
-      { status: 200 }
-    );
+  // 1. Liveness probe (checks process responsiveness and memory headroom)
+  if (probe === 'liveness') {
+    const isMemoryExceeded = mem.heapUsed > 1.5 * 1024 * 1024 * 1024;
+    if (isMemoryExceeded) {
+      return NextResponse.json(
+        { status: 'error', reason: 'Memory limit exceeded', system: systemMetrics },
+        { status: 503 }
+      );
+    }
+    return NextResponse.json({ status: 'ok', probe: 'liveness', timestamp }, { status: 200 });
   }
 
-  return NextResponse.json(
-    {
-      status: 'error',
-      timestamp,
-      application: 'DI Test',
-      phase: '01-foundation',
-      version: '0.3.0',
-      database: {
-        status: 'disconnected',
-        query: dbHealth.query,
-        error: dbHealth.error,
-      },
-      pool: poolMetrics,
-      system: systemMetrics,
+  // 2. Full diagnostics & Readiness check
+  const dbHealth = await checkDatabaseHealth();
+  let poolMetrics = { totalCount: 0, idleCount: 0, waitingCount: 0, max: 10 };
+  try {
+    const pool = getDatabasePool();
+    poolMetrics = getPoolMetrics(pool);
+  } catch {
+    // Ignore pool lookup failure during mock
+  }
+
+  const poolSaturationPct = poolMetrics.max > 0 
+    ? Math.round((poolMetrics.totalCount / poolMetrics.max) * 100) 
+    : 0;
+
+  const isDbHealthy = dbHealth.healthy && (dbHealth.latencyMs === undefined || dbHealth.latencyMs < 1000);
+  const isPoolHealthy = poolMetrics.waitingCount === 0 || poolMetrics.waitingCount < 5;
+  const isOverallHealthy = isDbHealthy && isPoolHealthy;
+
+  const responsePayload = {
+    status: isOverallHealthy ? 'ok' : 'error',
+    timestamp,
+    application: 'DI Test',
+    phase: '01-foundation',
+    version: '0.4.0',
+    database: {
+      status: dbHealth.healthy ? 'connected' : 'disconnected',
+      query: dbHealth.query,
+      result: dbHealth.result,
+      latencyMs: dbHealth.latencyMs,
+      error: dbHealth.error,
     },
-    { status: 503 }
-  );
+    pool: {
+      ...poolMetrics,
+      saturationPct: poolSaturationPct,
+    },
+    system: systemMetrics,
+  };
+
+  if (isOverallHealthy) {
+    return NextResponse.json(responsePayload, { status: 200 });
+  }
+
+  return NextResponse.json(responsePayload, { status: 503 });
 }

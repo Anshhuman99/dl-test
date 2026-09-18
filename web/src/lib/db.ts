@@ -61,18 +61,30 @@ export function sanitizeDatabaseError(error: unknown): string {
   return 'Database operation failed: service is currently unavailable or misconfigured.';
 }
 
+export interface PoolMetrics {
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+  max: number;
+}
+
 /**
- * Reads database credentials strictly from environment variables.
+ * Reads database credentials and pooling configuration strictly from environment variables.
  */
 export function getDatabasePoolConfig(): PoolConfig {
   const databaseUrl = process.env.DATABASE_URL;
+  const maxPool = parseInt(process.env.DB_POOL_MAX || (process.env.NODE_ENV === 'production' ? '20' : '10'), 10);
+  const minPool = parseInt(process.env.DB_POOL_MIN || '2', 10);
+  const idleTimeout = parseInt(process.env.DB_IDLE_TIMEOUT_MS || '30000', 10);
+  const connectionTimeout = parseInt(process.env.DB_CONNECTION_TIMEOUT_MS || '5000', 10);
 
   if (databaseUrl && databaseUrl.trim().length > 0) {
     return {
       connectionString: databaseUrl,
-      connectionTimeoutMillis: 5000,
-      idleTimeoutMillis: 30000,
-      max: 10,
+      connectionTimeoutMillis: connectionTimeout,
+      idleTimeoutMillis: idleTimeout,
+      min: minPool,
+      max: maxPool,
     };
   }
 
@@ -90,20 +102,25 @@ export function getDatabasePoolConfig(): PoolConfig {
     user,
     password,
     ssl,
-    connectionTimeoutMillis: 5000,
-    idleTimeoutMillis: 30000,
-    max: 10,
+    min: minPool,
+    max: maxPool,
+    connectionTimeoutMillis: connectionTimeout,
+    idleTimeoutMillis: idleTimeout,
   };
 }
 
-// Global caching for Next.js hot-reload development
+// Global and process caching for singleton pool management
 declare global {
   var __diTestPgPool: Pool | undefined;
 }
+let __prodPgPool: Pool | undefined;
 
 export function getDatabasePool(): Pool {
   if (process.env.NODE_ENV === 'production') {
-    return new Pool(getDatabasePoolConfig());
+    if (!__prodPgPool) {
+      __prodPgPool = new Pool(getDatabasePoolConfig());
+    }
+    return __prodPgPool;
   }
 
   if (!globalThis.__diTestPgPool) {
@@ -111,6 +128,17 @@ export function getDatabasePool(): Pool {
   }
 
   return globalThis.__diTestPgPool;
+}
+
+export function getPoolMetrics(poolOverride?: Pool): PoolMetrics {
+  const pool = poolOverride || getDatabasePool();
+  const cfg = getDatabasePoolConfig();
+  return {
+    totalCount: pool.totalCount ?? 0,
+    idleCount: pool.idleCount ?? 0,
+    waitingCount: pool.waitingCount ?? 0,
+    max: (cfg.max as number) || 10,
+  };
 }
 
 /**
@@ -155,6 +183,10 @@ export async function closeDatabasePool(): Promise<void> {
   if (globalThis.__diTestPgPool) {
     await globalThis.__diTestPgPool.end();
     globalThis.__diTestPgPool = undefined;
+  }
+  if (__prodPgPool) {
+    await __prodPgPool.end();
+    __prodPgPool = undefined;
   }
 }
 
