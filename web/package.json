@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "vitest run",
+    "test": "vitest run --max-workers=1",
     "test:watch": "vitest",
     "db:seed": "node --env-file=.env node_modules/.bin/tsx src/scripts/seed.ts"
   },

@@ -417,3 +417,8 @@ export interface PilotReadinessReport {
   diagnostics: string[];
 }
 
+// -----------------------------------------------------------------------------
+// v0.5.1: Proctoring Foundation Types
+// -----------------------------------------------------------------------------
+export * from './proctoring-types';
+

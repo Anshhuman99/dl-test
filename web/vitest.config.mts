@@ -11,6 +11,7 @@ export default defineConfig(({ mode }) => {
       environment: 'node',
       globals: true,
       fileParallelism: false,
+      maxWorkers: 1,
     },
     resolve: {
       alias: {

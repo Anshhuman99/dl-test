@@ -19,6 +19,7 @@ export interface AppConfig {
   dbConnectionTimeoutMs: number;
   faceServiceUrl: string;
   sessionExpiryHours: number;
+  proctoringEnabled: boolean;
 }
 
 export function validateEnvironment(): AppConfig {
@@ -55,5 +56,6 @@ export function validateEnvironment(): AppConfig {
     dbConnectionTimeoutMs,
     faceServiceUrl: process.env.FACE_SERVICE_URL || 'http://localhost:8000',
     sessionExpiryHours: parseInt(process.env.SESSION_EXPIRY_HOURS || '8', 10),
+    proctoringEnabled: process.env.ENABLE_PROCTORING !== 'false' && process.env.PROCTORING_ENABLED !== 'false',
   };
 }

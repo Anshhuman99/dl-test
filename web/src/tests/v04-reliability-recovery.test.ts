@@ -38,6 +38,12 @@ describe('v0.4 Phase 2: Reliability & Recovery', () => {
   });
 
   afterAll(async () => {
+    try {
+      const p = getDatabasePool();
+      await p.query(`DELETE FROM users WHERE email = 'recovery.drill.candidate@apex.edu'`);
+    } catch {
+      // Ignore if pool closed
+    }
     await closeDatabasePool();
   });
 
