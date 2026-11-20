@@ -31,6 +31,12 @@ yarn-error.log*
 # Python
 __pycache__/
 *.pyc
+face-service/.venv/
+
+# Biometric model weights (buffalo_l ONNX, ~325 MB). Licensed artefacts, never
+# committed. Provision with: ./scripts/fetch-buffalo-l-models.sh
+face-service/models/
+web/src/tests/fixtures/biometric-test-faces.json
 
 # Database Backups
 database/backups/

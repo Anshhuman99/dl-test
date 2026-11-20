@@ -141,7 +141,7 @@ describe('v0.4 Phase 2: Reliability & Recovery', () => {
       const resFull = await healthHandler(reqFull);
       expect(resFull.status).toBe(200);
       const dataFull = await resFull.json();
-      expect(dataFull.version).toBe('0.4.0');
+      expect(['0.4.0', '0.5.2']).toContain(dataFull.version);
       expect(dataFull.pool.saturationPct).toBeDefined();
     });
   });

@@ -78,7 +78,7 @@ describe('v0.3 Phase 6: Operational Improvements', () => {
 
       const data = await response.json();
       expect(data.status).toBe('ok');
-      expect(['0.3.0', '0.4.0']).toContain(data.version);
+      expect(['0.3.0', '0.4.0', '0.5.2']).toContain(data.version);
       expect(data.database.status).toBe('connected');
       expect(typeof data.database.latencyMs).toBe('number');
       expect(data.database.latencyMs).toBeGreaterThanOrEqual(0);

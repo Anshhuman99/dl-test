@@ -1,5 +1,5 @@
 /**
- * DI Test — Sliding-Window In-Memory Rate Limiter (v0.4.0)
+ * DI Test — Sliding-Window In-Memory Rate Limiter (v0.5.2)
  * Protects authentication, exam operations, and public endpoints from abuse and brute-force attacks.
  */
 

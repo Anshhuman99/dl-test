@@ -12,6 +12,7 @@ export default defineConfig(({ mode }) => {
       globals: true,
       fileParallelism: false,
       maxWorkers: 1,
+      globalSetup: ['./src/tests/global-setup.ts'],
     },
     resolve: {
       alias: {

@@ -1,4 +1,10 @@
-# DI Test — Face Verification Service Requirements (Optional high-performance dependencies)
+# DI Test — Face Verification Microservice Requirements (v0.5.2)
+pillow>=10.0.0
+numpy>=1.24.0
+scipy>=1.10.0
 fastapi>=0.110.0
 uvicorn>=0.29.0
 pydantic>=2.0.0
+onnxruntime>=1.17.0
+insightface>=0.7.3
+opencv-python-headless>=4.8.0

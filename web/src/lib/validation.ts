@@ -1,5 +1,5 @@
 /**
- * DI Test — Input Validation & Data Sanitization Library (v0.4.0)
+ * DI Test — Input Validation & Data Sanitization Library (v0.5.2)
  * Defensive input verification, anti-injection, and payload bounds checking.
  */
 

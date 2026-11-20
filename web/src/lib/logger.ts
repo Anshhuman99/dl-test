@@ -1,5 +1,5 @@
 /**
- * DI Test — Production Structured Logger (v0.4.0)
+ * DI Test — Production Structured Logger (v0.5.2)
  * Emits machine-readable JSON logs with correlation IDs and automated secret masking.
  */
 
@@ -25,17 +25,39 @@ const SENSITIVE_KEY_PATTERNS = [
   /snapshot_data/i,
   /reference_image/i,
   /candidate_image/i,
+  /photo_data/i,
+  /embedding/i,
+  /feature_vector/i,
+  /face_features/i,
+  /biometric/i,
+  /landmark/i,
+  /kpss/i,
+  /vector/i,
+  /template/i,
 ];
 
 /**
  * Recursively masks sensitive fields in log payloads to prevent credential/biometric leakage.
  */
 export function maskSensitiveData(data: unknown): unknown {
-  if (!data || typeof data !== 'object') {
+  if (!data) return data;
+
+  if (typeof data === 'string') {
+    if (data.startsWith('data:image/') || (data.length >= 64 && data.trim().endsWith('='))) {
+      return `[REDACTED_IMAGE_PAYLOAD: length=${data.length} chars]`;
+    }
+    return data;
+  }
+
+  if (typeof data !== 'object') {
     return data;
   }
 
   if (Array.isArray(data)) {
+    // Detect numeric vectors (e.g. ArcFace embeddings or landmarks)
+    if (data.length >= 4 && data.slice(0, 4).every((x) => typeof x === 'number')) {
+      return `[REDACTED_NUMERIC_VECTOR: dim=${data.length}]`;
+    }
     return data.map((item) => maskSensitiveData(item));
   }
 
@@ -43,9 +65,17 @@ export function maskSensitiveData(data: unknown): unknown {
   for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
     const isSensitive = SENSITIVE_KEY_PATTERNS.some((pattern) => pattern.test(key));
     if (isSensitive) {
-      masked[key] = '[REDACTED]';
+      if (Array.isArray(value)) {
+        masked[key] = `[REDACTED_VECTOR: dim=${value.length}]`;
+      } else if (typeof value === 'string') {
+        masked[key] = `[REDACTED_PAYLOAD: length=${value.length}]`;
+      } else {
+        masked[key] = '[REDACTED]';
+      }
     } else if (value && typeof value === 'object') {
       masked[key] = maskSensitiveData(value);
+    } else if (typeof value === 'string' && (value.startsWith('data:image/') || (value.length >= 64 && value.trim().endsWith('=')))) {
+      masked[key] = `[REDACTED_IMAGE_PAYLOAD: length=${value.length} chars]`;
     } else {
       masked[key] = value;
     }

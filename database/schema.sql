@@ -196,7 +196,7 @@ CREATE TABLE IF NOT EXISTS face_verifications (
   snapshot_data TEXT,
   confidence_score NUMERIC(5,2) NOT NULL,
   is_verified BOOLEAN NOT NULL DEFAULT FALSE,
-  status VARCHAR(20) NOT NULL DEFAULT 'MATCH' CHECK (status IN ('MATCH', 'MISMATCH', 'NO_FACE', 'MULTIPLE_FACES', 'FAILED')),
+  status VARCHAR(20) NOT NULL DEFAULT 'MATCH' CHECK (status IN ('VERIFIED', 'MATCH', 'MISMATCH', 'UNCERTAIN', 'NO_FACE', 'MULTIPLE_FACES', 'FAILED')),
   verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   metadata JSONB DEFAULT '{}'::jsonb,
   CONSTRAINT face_verifications_id_institution_key UNIQUE (id, institution_id)

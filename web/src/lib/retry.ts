@@ -1,5 +1,5 @@
 /**
- * DI Test — Resilient Retry Utility (v0.4.0)
+ * DI Test — Resilient Retry Utility (v0.5.2)
  * Provides exponential backoff with full jitter for transient database and network failures.
  */
 

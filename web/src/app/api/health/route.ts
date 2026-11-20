@@ -49,8 +49,8 @@ export async function GET(req?: NextRequest) {
     status: isOverallHealthy ? 'ok' : 'error',
     timestamp,
     application: 'DI Test',
-    phase: '01-foundation',
-    version: '0.4.0',
+    phase: '02-biometrics',
+    version: '0.5.2',
     database: {
       status: dbHealth.healthy ? 'connected' : 'disconnected',
       query: dbHealth.query,

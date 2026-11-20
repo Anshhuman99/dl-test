@@ -11,6 +11,9 @@ import {
 import { hashPassword } from '@/lib/password';
 import { createSession } from '@/lib/auth';
 import {
+  createExam,
+  addQuestion,
+  publishExam,
   startOrResumeAttempt,
   saveStudentAnswer,
   submitExamAttempt,
@@ -22,7 +25,7 @@ import { POST as interventionsHandler } from '@/app/api/teacher/exams/[examId]/i
 describe('v0.4 Phase 5: Examination Operations & Scaled Lab Simulation', () => {
   let pool: Pool;
   let teacherToken: string;
-  const examId = 'a0000000-0000-0000-0000-000000000102'; // Apex General Science Exam
+  let examId: string;
   const CANDIDATE_COUNT = 25;
   const studentIds: string[] = [];
   const attemptIds: string[] = [];
@@ -33,9 +36,29 @@ describe('v0.4 Phase 5: Examination Operations & Scaled Lab Simulation', () => {
 
     teacherToken = await createSession(USER_TEACHER_A_ID, pool);
 
-    // Clean any prior allocations and attempts for this exam
-    await pool.query(`DELETE FROM exam_allocations WHERE exam_id = $1`, [examId]);
-    await pool.query(`DELETE FROM exam_attempts WHERE exam_id = $1`, [examId]);
+    // Create an isolated exam for scaled operations test suite
+    const createdExam = await createExam(INSTITUTION_A_ID, USER_TEACHER_A_ID, {
+      title: 'Scaled Lab Simulation Isolated Exam',
+      instructions: 'For 25-candidate scaled lab operations simulation',
+      durationMinutes: 60,
+      totalMarks: 10,
+      negativeMarking: 0,
+      startsAt: new Date(Date.now() - 3600000).toISOString(),
+      endsAt: new Date(Date.now() + 86400000).toISOString(),
+    });
+    examId = createdExam.id;
+
+    await addQuestion(examId, INSTITUTION_A_ID, {
+      text: 'What is the primary function of an operating system scheduler?',
+      marks: 10,
+      options: [
+        { label: 'A', text: 'Process scheduling', isCorrect: true },
+        { label: 'B', text: 'Disk formatting', isCorrect: false },
+        { label: 'C', text: 'Network routing', isCorrect: false },
+        { label: 'D', text: 'Compiling code', isCorrect: false },
+      ],
+    });
+    await publishExam(examId, INSTITUTION_A_ID);
 
     // 1. Create 25 lab workstations (WS-01 to WS-25)
     for (let i = 1; i <= CANDIDATE_COUNT; i++) {
@@ -62,9 +85,6 @@ describe('v0.4 Phase 5: Examination Operations & Scaled Lab Simulation', () => {
       const studentId = userRes.rows[0].id;
       studentIds.push(studentId);
 
-      // Clean up prior attempt
-      await pool.query(`DELETE FROM exam_attempts WHERE exam_id = $1 AND student_id = $2`, [examId, studentId]);
-
       // Map to workstation
       const code = `WS-${String(i).padStart(2, '0')}`;
       const wsRes = await pool.query(
@@ -83,12 +103,6 @@ describe('v0.4 Phase 5: Examination Operations & Scaled Lab Simulation', () => {
   });
 
   afterAll(async () => {
-    // Cleanup synthetic students and attempts
-    if (studentIds.length > 0) {
-      await pool.query(`DELETE FROM exam_allocations WHERE exam_id = $1`, [examId]);
-      await pool.query(`DELETE FROM exam_attempts WHERE student_id = ANY($1::uuid[])`, [studentIds]);
-      await pool.query(`DELETE FROM users WHERE id = ANY($1::uuid[])`, [studentIds]);
-    }
     await closeDatabasePool();
   });
 

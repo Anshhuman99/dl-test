@@ -22,6 +22,7 @@ import {
   grantTimeExtension,
 } from '../lib/pilot-service';
 import { enrollStudentFace, verifyAttemptFace } from '../lib/face-service';
+import { loadBiometricTestFaces } from '../tests/fixtures/biometric-test-faces';
 import { recordSecurityEvent } from '../lib/security-service';
 
 export interface PilotSimulationResult {
@@ -113,8 +114,9 @@ export async function runPilotSimulation(poolOverride?: Pool): Promise<PilotSimu
 
   // 4. Enroll Student Face Profiles
   console.log('\n4. Enrolling baseline face profiles for candidates...');
-  // Dummy high-entropy face bytes (valid profile)
-  const faceBytes = Buffer.from(Array.from({ length: 512 }, (_, i) => i % 256)).toString('base64');
+  // Valid face photo fixture
+  const biometricTestFaces = loadBiometricTestFaces();
+  const faceBytes = biometricTestFaces.candidateAPhoto;
   for (const s of students) {
     await enrollStudentFace(s.id, institutionId, faceBytes);
   }
@@ -459,7 +461,7 @@ export async function runPilotSimulation(poolOverride?: Pool): Promise<PilotSimu
     console.log(`   [Vikram] Incident logged: TAB_BLUR. Integrity Score reduced to ${event.integrityScore}%`);
 
     // 2. Invigilator checks candidate via biometric snapshot
-    const snap = Buffer.from(Array.from({ length: 512 }, (_, i) => i % 256)).toString('base64');
+    const snap = biometricTestFaces.candidateAMatchSnapshot;
     const faceCheck = await verifyAttemptFace(attempt.id, institutionId, s.id, snap, 'PERIODIC');
     console.log(`   [Vikram] Proctor periodic biometric verification: ${faceCheck.status} (${faceCheck.confidenceScore}%)`);
 

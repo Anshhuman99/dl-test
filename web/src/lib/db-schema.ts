@@ -203,7 +203,7 @@ CREATE TABLE IF NOT EXISTS face_verifications (
   snapshot_data TEXT,
   confidence_score NUMERIC(5,2) NOT NULL,
   is_verified BOOLEAN NOT NULL DEFAULT FALSE,
-  status VARCHAR(20) NOT NULL DEFAULT 'MATCH' CHECK (status IN ('MATCH', 'MISMATCH', 'NO_FACE', 'MULTIPLE_FACES', 'FAILED')),
+  status VARCHAR(20) NOT NULL DEFAULT 'MATCH' CHECK (status IN ('VERIFIED', 'MATCH', 'MISMATCH', 'UNCERTAIN', 'NO_FACE', 'MULTIPLE_FACES', 'FAILED')),
   verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   metadata JSONB DEFAULT '{}'::jsonb,
   CONSTRAINT face_verifications_id_institution_key UNIQUE (id, institution_id)
@@ -522,6 +522,24 @@ export async function initDatabase(poolOverride?: Pool): Promise<void> {
       ON proctoring_events(event_type, severity);
     CREATE INDEX IF NOT EXISTS idx_proctoring_events_created 
       ON proctoring_events(created_at DESC);
+
+    -- Immutability trigger for exam_audit_events (Migration 009)
+    CREATE OR REPLACE FUNCTION exam_audit_events_immutable()
+    RETURNS TRIGGER AS $$
+    BEGIN
+        RAISE EXCEPTION
+            'exam_audit_events is append-only: % is not permitted on an audit record',
+            TG_OP
+            USING ERRCODE = 'restrict_violation';
+    END;
+    $$ LANGUAGE plpgsql;
+
+    DROP TRIGGER IF EXISTS trg_exam_audit_events_immutable ON exam_audit_events;
+
+    CREATE TRIGGER trg_exam_audit_events_immutable
+        BEFORE UPDATE OR DELETE ON exam_audit_events
+        FOR EACH ROW
+        EXECUTE FUNCTION exam_audit_events_immutable();
   `);
 }
 
@@ -725,7 +743,11 @@ export async function seedDatabase(poolOverride?: Pool): Promise<void> {
           id, institution_id, created_by, title, instructions,
           duration_minutes, total_marks, negative_marking, starts_at, ends_at, status, published_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        ON CONFLICT (id) DO NOTHING
+        ON CONFLICT (id) DO UPDATE SET
+          starts_at = EXCLUDED.starts_at,
+          ends_at = EXCLUDED.ends_at,
+          published_at = EXCLUDED.published_at,
+          updated_at = NOW()
         RETURNING id;
       `, [
         exam.id,
@@ -749,13 +771,15 @@ export async function seedDatabase(poolOverride?: Pool): Promise<void> {
           await client.query(`
             INSERT INTO questions (
               id, institution_id, exam_id, text, position, marks, subject, topic, difficulty
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (id) DO NOTHING;
           `, [q.id, exam.institutionId, exam.id, q.text, q.position, q.marks, q.subject, q.topic, q.difficulty]);
 
           for (const opt of q.options) {
             await client.query(`
               INSERT INTO question_options (id, institution_id, question_id, label, text, is_correct)
-              VALUES ($1, $2, $3, $4, $5, $6);
+              VALUES ($1, $2, $3, $4, $5, $6)
+              ON CONFLICT (id) DO NOTHING;
             `, [opt.id, exam.institutionId, q.id, opt.label, opt.text, opt.isCorrect]);
           }
         }
@@ -763,13 +787,15 @@ export async function seedDatabase(poolOverride?: Pool): Promise<void> {
         await client.query(`
           INSERT INTO questions (
             id, institution_id, exam_id, text, position, marks, subject, topic, difficulty
-          ) VALUES ($1, $2, $3, $4, 1, 5, $5, $6, 'EASY');
+          ) VALUES ($1, $2, $3, $4, 1, 5, $5, $6, 'EASY')
+          ON CONFLICT (id) DO NOTHING;
         `, [exam.questionId, exam.institutionId, exam.id, exam.text, exam.subject, exam.topic]);
 
         for (const opt of exam.options) {
           await client.query(`
             INSERT INTO question_options (id, institution_id, question_id, label, text, is_correct)
-            VALUES ($1, $2, $3, $4, $5, $6);
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (id) DO NOTHING;
           `, [opt.id, exam.institutionId, exam.questionId, opt.label, opt.text, opt.isCorrect]);
         }
       }

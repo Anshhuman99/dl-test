@@ -31,6 +31,14 @@ services:
     restart: always
     ports:
       - "8000:8000"
+    environment:
+      NODE_ENV: production
+      # Authorised biometric service credentials. Both must be set to high-entropy
+      # values; face-service refuses to boot in production with a default/empty one.
+      FACE_SERVICE_SECRET: ${FACE_SERVICE_SECRET:?FACE_SERVICE_SECRET must be set in .env}
+      # Dedicated HMAC key for template signing, independent of the transport secret.
+      BIOMETRIC_SIGNING_KEY: ${BIOMETRIC_SIGNING_KEY:?BIOMETRIC_SIGNING_KEY must be set in .env}
+      ENFORCE_FACE_AUTH: "true"
     healthcheck:
       test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8000/health\")'"]
       interval: 15s
@@ -60,6 +68,10 @@ services:
       DB_IDLE_TIMEOUT_MS: 30000
       DB_CONNECTION_TIMEOUT_MS: 5000
       FACE_SERVICE_URL: http://face-service:8000
+      # Service-to-service credential presented to the face service.
+      FACE_SERVICE_SECRET: ${FACE_SERVICE_SECRET:?FACE_SERVICE_SECRET must be set in .env}
+      BIOMETRIC_SIGNING_KEY: ${BIOMETRIC_SIGNING_KEY:?BIOMETRIC_SIGNING_KEY must be set in .env}
+      ENFORCE_FACE_AUTH: "true"
       SESSION_EXPIRY_HOURS: 8
 
 volumes:

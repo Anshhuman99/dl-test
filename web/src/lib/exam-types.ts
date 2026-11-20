@@ -280,7 +280,7 @@ export interface StudentAttemptReview {
 // -----------------------------------------------------------------------------
 // Phase 07: Face Verification Types
 // -----------------------------------------------------------------------------
-export type FaceVerificationStatus = 'MATCH' | 'MISMATCH' | 'NO_FACE' | 'MULTIPLE_FACES' | 'FAILED';
+export type FaceVerificationStatus = 'VERIFIED' | 'MATCH' | 'MISMATCH' | 'UNCERTAIN' | 'NO_FACE' | 'MULTIPLE_FACES' | 'FAILED';
 
 export interface StudentFaceProfile {
   id: string;

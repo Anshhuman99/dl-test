@@ -10,6 +10,7 @@ import {
   USER_STUDENT_A2_ID,
 } from '@/lib/db-schema';
 import { createSession } from '@/lib/auth';
+import { createExam, addQuestion, publishExam } from '@/lib/cbt-service';
 import { GET as getHistoryHandler } from '@/app/api/student/history/route';
 import { GET as getReportHandler } from '@/app/api/teacher/exams/[examId]/report/route';
 import { GET as exportDetailedHandler } from '@/app/api/teacher/exams/[examId]/detailed-export/route';
@@ -19,7 +20,7 @@ describe('v0.3 Phase 4: Results & Reporting', () => {
   let pool: Pool;
   let teacherTokenA: string;
   let studentTokenA: string;
-  const publishedExamId = 'a0000000-0000-0000-0000-000000000102'; // Apex General Science Exam (total_marks: 10)
+  let publishedExamId: string;
 
   beforeAll(async () => {
     pool = getDatabasePool();
@@ -37,6 +38,40 @@ describe('v0.3 Phase 4: Results & Reporting', () => {
       `UPDATE users SET department = 'CHEMISTRY', batch = 'BATCH-2026' WHERE id = $1`,
       [USER_STUDENT_A2_ID]
     );
+
+    // Create an isolated exam for this test suite
+    const createdExam = await createExam(INSTITUTION_A_ID, USER_TEACHER_A_ID, {
+      title: 'Reporting Analytics Isolated Exam',
+      instructions: 'For results and reporting analytics evaluation',
+      durationMinutes: 30,
+      totalMarks: 10,
+      negativeMarking: 0,
+      startsAt: new Date(Date.now() - 3600000).toISOString(),
+      endsAt: new Date(Date.now() + 86400000).toISOString(),
+    });
+    publishedExamId = createdExam.id;
+
+    await addQuestion(publishedExamId, INSTITUTION_A_ID, {
+      text: 'Question 1',
+      marks: 5,
+      options: [
+        { label: 'A', text: 'Correct', isCorrect: true },
+        { label: 'B', text: 'Wrong', isCorrect: false },
+        { label: 'C', text: 'Wrong', isCorrect: false },
+        { label: 'D', text: 'Wrong', isCorrect: false },
+      ],
+    });
+    await addQuestion(publishedExamId, INSTITUTION_A_ID, {
+      text: 'Question 2',
+      marks: 5,
+      options: [
+        { label: 'A', text: 'Correct', isCorrect: true },
+        { label: 'B', text: 'Wrong', isCorrect: false },
+        { label: 'C', text: 'Wrong', isCorrect: false },
+        { label: 'D', text: 'Wrong', isCorrect: false },
+      ],
+    });
+    await publishExam(publishedExamId, INSTITUTION_A_ID);
 
     // Seed completed exam attempts for both students to evaluate reports
     // Student A: 10/10 (100%) -> Grade A

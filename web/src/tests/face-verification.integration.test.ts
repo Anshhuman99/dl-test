@@ -12,6 +12,7 @@ import {
 } from '@/lib/db-schema';
 import { createSession } from '@/lib/auth';
 import { createExam, addQuestion, publishExam } from '@/lib/cbt-service';
+import { loadBiometricTestFaces } from './fixtures/biometric-test-faces';
 import { POST as enrollFaceHandler } from '@/app/api/student/face/enroll/route';
 import { GET as getProfileRouteHandler } from '@/app/api/student/face/profile/route';
 import { POST as verifyFaceHandler } from '@/app/api/student/attempts/[attemptId]/face-verify/route';
@@ -28,14 +29,9 @@ describe('Phase 07 Acceptance Tests: Candidate Face Verification', () => {
   let examId: string;
   let attemptId: string;
 
-  // Generate deterministic synthetic image base64
-  const validPhotoA = Buffer.from(
-    Array.from({ length: 256 * 4 }, (_, i) => i % 256)
-  ).toString('base64');
-
-  const validPhotoAMatch = Buffer.from(
-    Array.from({ length: 256 * 4 }, (_, i) => i % 256)
-  ).toString('base64');
+  // Authentic face image base64 fixtures from InsightFace evaluation set
+  const { candidateAPhoto: validPhotoA, candidateAMatchSnapshot: validPhotoAMatch } =
+    loadBiometricTestFaces();
 
   const blankPhoto = Buffer.from(new Uint8Array(100)).toString('base64');
 

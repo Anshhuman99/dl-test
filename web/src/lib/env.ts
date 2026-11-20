@@ -1,5 +1,5 @@
 /**
- * DI Test — Environment Variable Manager & Validator (v0.4.0)
+ * DI Test — Environment Variable Manager & Validator (v0.5.2)
  * Validates and exposes typed configuration across development, staging, and production.
  */
 
