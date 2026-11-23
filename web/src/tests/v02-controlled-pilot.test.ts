@@ -2,12 +2,14 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Pool } from 'pg';
 import { getDatabasePool, closeDatabasePool } from '@/lib/db';
 import { runPilotSimulation } from '../scripts/run-pilot-simulation';
+import { initDatabase } from '@/lib/db-schema';
 
 describe('DI Test v0.2 Phase 4: Controlled Institutional Pilot Simulation', () => {
   let pool: Pool;
 
   beforeAll(async () => {
     pool = getDatabasePool();
+    await initDatabase(pool);
   });
 
   afterAll(async () => {

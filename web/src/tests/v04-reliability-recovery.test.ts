@@ -1,3 +1,4 @@
+import { version } from '../../package.json';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Pool } from 'pg';
 import { NextRequest } from 'next/server';
@@ -141,7 +142,7 @@ describe('v0.4 Phase 2: Reliability & Recovery', () => {
       const resFull = await healthHandler(reqFull);
       expect(resFull.status).toBe(200);
       const dataFull = await resFull.json();
-      expect(['0.4.0', '0.5.2']).toContain(dataFull.version);
+      expect(dataFull.version).toBe(version);
       expect(dataFull.pool.saturationPct).toBeDefined();
     });
   });

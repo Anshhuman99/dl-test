@@ -5,6 +5,8 @@ import { AdminUserManagement } from './AdminUserManagement';
 import { PilotReadinessWidget } from '@/components/admin/PilotReadinessWidget';
 import { getPilotReadinessReport } from '@/lib/pilot-service';
 import { SafeUser, Role } from '@/lib/auth';
+import { getPrivacyPolicy } from '@/lib/biometric-privacy';
+import { ProctorPrivacySettings } from './ProctorPrivacySettings';
 
 export const dynamic = 'force-dynamic';
 
@@ -35,7 +37,16 @@ export default async function AdminDashboardPage() {
   const studentsCount = initialUsers.filter((u) => u.role === 'STUDENT').length;
   const adminsCount = initialUsers.filter((u) => u.role === 'ADMIN').length;
 
-  const readinessReport = await getPilotReadinessReport();
+  const [readinessReport, privacyPolicy, enrollments] = await Promise.all([
+    getPilotReadinessReport(),
+    getPrivacyPolicy(auth.user.institutionId, pool),
+    pool.query(
+      `SELECT u.id, u.name, p.retention_hold AS hold
+         FROM student_face_profiles p JOIN users u ON u.id = p.user_id AND u.institution_id = p.institution_id
+        WHERE p.institution_id = $1 ORDER BY u.name`,
+      [auth.user.institutionId],
+    ),
+  ]);
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 flex flex-col font-sans">
@@ -58,6 +69,7 @@ export default async function AdminDashboardPage() {
 
         {/* Pilot Readiness Diagnostic Widget */}
         <PilotReadinessWidget initialReport={readinessReport} />
+        <ProctorPrivacySettings initialPolicy={privacyPolicy} students={enrollments.rows} />
 
         {/* Tenant Summary Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

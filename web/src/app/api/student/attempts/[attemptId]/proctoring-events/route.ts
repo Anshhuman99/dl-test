@@ -25,7 +25,6 @@ export async function POST(
         durationMs: body.durationMs ?? body.duration_ms,
         confidence: body.confidence,
         severity: body.severity,
-        evidenceId: body.evidenceId || body.evidence_id,
         metadata: body.metadata || {},
         idempotencyKey: body.idempotencyKey || body.idempotency_key,
       },

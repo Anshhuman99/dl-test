@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { Pool } from 'pg';
 import { NextRequest } from 'next/server';
 import { getDatabasePool } from '@/lib/db';
@@ -14,7 +14,10 @@ import { createSession } from '@/lib/auth';
 import { createExam, addQuestion, publishExam, startOrResumeAttempt } from '@/lib/cbt-service';
 import { POST as enrollFaceHandler } from '@/app/api/student/face/enroll/route';
 import { GET as getProfileRouteHandler } from '@/app/api/student/face/profile/route';
-import { POST as verifyFaceHandler } from '@/app/api/student/attempts/[attemptId]/face-verify/route';
+import {
+  GET as getReverificationPromptHandler,
+  POST as verifyFaceHandler,
+} from '@/app/api/student/attempts/[attemptId]/face-verify/route';
 import { GET as listVerificationsHandler } from '@/app/api/teacher/attempts/[attemptId]/face-verifications/route';
 import { POST as reviewVerificationHandler } from '@/app/api/teacher/attempts/[attemptId]/face-verifications/[verificationId]/review/route';
 import { POST as requestReverificationHandler } from '@/app/api/teacher/attempts/[attemptId]/request-reverification/route';
@@ -32,6 +35,7 @@ import {
   defaultFaceRecognitionProvider,
 } from '@/lib/face-service';
 import { loadBiometricTestFaces } from './fixtures/biometric-test-faces';
+import { decodeTemplate, encodeTemplate } from '@/lib/biometric-privacy';
 
 describe('DI Test v0.5.2 Acceptance Tests: Biometric Identity & Liveness Subsystem', () => {
   let pool: Pool;
@@ -155,7 +159,8 @@ describe('DI Test v0.5.2 Acceptance Tests: Biometric Identity & Liveness Subsyst
         [USER_STUDENT_A_ID]
       );
       expect(dbRow.rows[0].face_features).toBeDefined();
-      const template = dbRow.rows[0].face_features as BiometricTemplate;
+      expect(dbRow.rows[0].face_features.embedding).toBeUndefined();
+      const template = decodeTemplate(dbRow.rows[0].face_features, INSTITUTION_A_ID, USER_STUDENT_A_ID) as BiometricTemplate;
       expect(template.dimension).toBe(512);
       expect(template.modelName).toBe('InsightFace-buffalo_l-w600k_r50');
       expect(template.signature).toBeDefined();
@@ -230,13 +235,13 @@ describe('DI Test v0.5.2 Acceptance Tests: Biometric Identity & Liveness Subsyst
         'SELECT face_features FROM student_face_profiles WHERE user_id = $1',
         [USER_STUDENT_A_ID]
       );
-      const tamperedTemplate = { ...originalRow.rows[0].face_features };
+      const tamperedTemplate = decodeTemplate(originalRow.rows[0].face_features, INSTITUTION_A_ID, USER_STUDENT_A_ID) as BiometricTemplate;
       tamperedTemplate.embedding = [...tamperedTemplate.embedding];
       tamperedTemplate.embedding[0] = (tamperedTemplate.embedding[0] + 0.5) % 1.0;
 
       await pool.query(
         'UPDATE student_face_profiles SET face_features = $1 WHERE user_id = $2',
-        [JSON.stringify(tamperedTemplate), USER_STUDENT_A_ID]
+        [JSON.stringify(encodeTemplate(tamperedTemplate, INSTITUTION_A_ID, USER_STUDENT_A_ID)), USER_STUDENT_A_ID]
       );
 
       try {
@@ -565,6 +570,60 @@ describe('DI Test v0.5.2 Acceptance Tests: Biometric Identity & Liveness Subsyst
         [attemptAId, 'REVERIFICATION_REQUESTED']
       );
       expect(auditRes.rows.length).toBe(1);
+    });
+
+    it('delivers the invigilator prompt only to the attempt owner and clears it after a recorded check', async () => {
+      const props = { params: Promise.resolve({ attemptId: attemptAId }) };
+      const otherStudent = await getReverificationPromptHandler(makeReq('GET', studentTokenB), props);
+      expect(otherStudent.status).toBe(404);
+
+      const requested = await getReverificationPromptHandler(makeReq('GET', studentTokenA), props);
+      expect(requested.status).toBe(200);
+      expect(requested.headers.get('cache-control')).toBe('no-store');
+      expect(await requested.json()).toEqual({ prompt: 'INVIGILATOR' });
+
+      const completed = await verifyFaceHandler(makeReq('POST', studentTokenA, {
+        snapshotData: candidateAMatchSnapshot,
+        verificationType: 'PERIODIC',
+      }), props);
+      expect(completed.status).toBe(200);
+      expect((await completed.json()).verification.isVerified).toBe(true);
+
+      const cleared = await getReverificationPromptHandler(makeReq('GET', studentTokenA), props);
+      expect(await cleared.json()).toEqual({ prompt: null });
+    });
+
+    it('returns a periodic prompt when an active candidate is due', async () => {
+      const props = { params: Promise.resolve({ attemptId: attemptAId }) };
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60 * 1000);
+      try {
+        const due = await getReverificationPromptHandler(makeReq('GET', studentTokenA), props);
+        expect(await due.json()).toEqual({ prompt: 'PERIODIC' });
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('stops prompting and rejects new requests and captures after the attempt expires', async () => {
+      const props = { params: Promise.resolve({ attemptId: attemptAId }) };
+      const { rows: [attempt] } = await pool.query(
+        'SELECT expires_at FROM exam_attempts WHERE id = $1',
+        [attemptAId]
+      );
+      await pool.query("UPDATE exam_attempts SET expires_at = NOW() - interval '1 minute' WHERE id = $1", [attemptAId]);
+      try {
+        const inactive = await getReverificationPromptHandler(makeReq('GET', studentTokenA), props);
+        expect(await inactive.json()).toEqual({ prompt: null });
+        const request = await requestReverificationHandler(makeReq('POST', teacherTokenA), props);
+        expect(request.status).toBe(409);
+        const capture = await verifyFaceHandler(makeReq('POST', studentTokenA, {
+          snapshotData: candidateAMatchSnapshot,
+          verificationType: 'PERIODIC',
+        }), props);
+        expect(capture.status).toBe(409);
+      } finally {
+        await pool.query('UPDATE exam_attempts SET expires_at = $2 WHERE id = $1', [attemptAId, attempt.expires_at]);
+      }
     });
 
     it('prevents students from requesting teacher reverification (403)', async () => {

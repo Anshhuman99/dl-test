@@ -24,6 +24,7 @@ import type {
 } from './exam-types';
 import { validateExamInput, validateQuestionInput, validatePublish } from './exam-validation';
 import { validateExamLanIp } from './pilot-service';
+import { isValidUuid } from './validation';
 
 export class ServiceError extends Error {
   constructor(message: string, public status: number = 400) {
@@ -963,6 +964,7 @@ export async function getAttemptState(
     status: attempt.status,
     startedAt: new Date(attempt.started_at).toISOString(),
     expiresAt: new Date(attempt.expires_at).toISOString(),
+    isDisqualified: Boolean(attempt.is_disqualified),
     submittedAt: attempt.submitted_at ? new Date(attempt.submitted_at).toISOString() : null,
     remainingSeconds: attempt.status === 'IN_PROGRESS' ? remainingSeconds : 0,
     questions,
@@ -978,92 +980,61 @@ export async function saveStudentAnswer(
   input: SaveAnswerInput
 ): Promise<StudentSavedAnswer> {
   const pool = getDatabasePool();
+  const selectedOptionId = input.selectedOptionId || null;
+  const optionId = isValidUuid(selectedOptionId) ? selectedOptionId : null;
+  const isFlagged = Boolean(input.isFlagged);
 
-  // 1. Validate attempt status & expiry
-  const attemptRes = await pool.query(
-    `
-    SELECT *
-    FROM exam_attempts
-    WHERE id = $1 AND institution_id = $2 AND student_id = $3
-  `,
-    [attemptId, institutionId, studentId]
+  // Hold the attempt row through the write so submission sees every acknowledged answer.
+  const { rows: [answer] } = await pool.query<{
+    status: string;
+    is_disqualified: boolean;
+    expired: boolean;
+    question_exists: boolean;
+    label: OptionLabel | null;
+  }>(
+    `WITH locked_attempt AS (
+       SELECT id, institution_id, exam_id, status, is_disqualified, expires_at
+       FROM exam_attempts
+       WHERE id = $1 AND institution_id = $2 AND student_id = $3
+       FOR SHARE
+     ), attempt AS MATERIALIZED (
+       SELECT *, expires_at < clock_timestamp() AS expired FROM locked_attempt
+     ), target AS (
+       SELECT q.id AS question_id, o.id AS option_id, o.label
+       FROM attempt a
+       LEFT JOIN questions q ON q.id = $4 AND q.exam_id = a.exam_id AND q.institution_id = a.institution_id
+       LEFT JOIN question_options o ON o.id = $5 AND o.question_id = q.id AND o.institution_id = a.institution_id
+     ), saved AS (
+       INSERT INTO student_answers (
+         institution_id, attempt_id, question_id, selected_option_id, selected_label, is_flagged, answered_at
+       )
+       SELECT a.institution_id, a.id, t.question_id, t.option_id, t.label, $6, NOW()
+       FROM attempt a CROSS JOIN target t
+       WHERE a.status = 'IN_PROGRESS' AND NOT a.is_disqualified AND NOT a.expired
+         AND t.question_id IS NOT NULL AND (NOT $7::boolean OR t.option_id IS NOT NULL)
+       ON CONFLICT (attempt_id, question_id) DO UPDATE SET
+         selected_option_id = EXCLUDED.selected_option_id,
+         selected_label = EXCLUDED.selected_label,
+         is_flagged = EXCLUDED.is_flagged,
+         answered_at = EXCLUDED.answered_at
+     )
+     SELECT a.status, a.is_disqualified, a.expired, t.question_id IS NOT NULL AS question_exists, t.label
+     FROM attempt a CROSS JOIN target t`,
+    [attemptId, institutionId, studentId, isValidUuid(input.questionId) ? input.questionId : null,
+      optionId, isFlagged, selectedOptionId !== null],
   );
-
-  if (attemptRes.rows.length === 0) {
-    throw new ServiceError('Attempt not found.', 404);
-  }
-
-  const attempt = attemptRes.rows[0];
-
-  if (attempt.status !== 'IN_PROGRESS') {
+  if (!answer) throw new ServiceError('Attempt not found.', 404);
+  if (answer.status !== 'IN_PROGRESS') {
     throw new ServiceError('Cannot modify answers on a submitted or expired exam.', 403);
   }
-
-  if (attempt.is_disqualified) {
-    throw new ServiceError('Attempt has been disqualified by invigilator.', 403);
-  }
-
-  if (Date.now() > new Date(attempt.expires_at).getTime()) {
-    // Expired, submit and reject
+  if (answer.is_disqualified) throw new ServiceError('Attempt has been disqualified by invigilator.', 403);
+  if (answer.expired) {
     await submitExamAttempt(attemptId, institutionId, studentId);
     throw new ServiceError('Examination time has expired. Exam submitted automatically.', 403);
   }
-
-  // 2. Validate question belongs to this exam
-  const qRes = await pool.query(
-    `
-    SELECT id 
-    FROM questions 
-    WHERE id = $1 AND exam_id = $2 AND institution_id = $3
-  `,
-    [input.questionId, attempt.exam_id, institutionId]
-  );
-
-  if (qRes.rows.length === 0) {
-    throw new ServiceError('Invalid question for this exam.', 400);
-  }
-
-  // 3. If selectedOptionId is provided, validate it belongs to this question
-  let selectedLabel: string | null = null;
-  if (input.selectedOptionId) {
-    const optRes = await pool.query(
-      `
-      SELECT label
-      FROM question_options
-      WHERE id = $1 AND question_id = $2 AND institution_id = $3
-    `,
-      [input.selectedOptionId, input.questionId, institutionId]
-    );
-
-    if (optRes.rows.length === 0) {
-      throw new ServiceError('Invalid option for this question.', 400);
-    }
-    selectedLabel = optRes.rows[0].label;
-  }
-
-  const isFlagged = Boolean(input.isFlagged);
-
-  // 4. Upsert student answer
-  await pool.query(
-    `
-    INSERT INTO student_answers (
-      institution_id, attempt_id, question_id, selected_option_id, selected_label, is_flagged, answered_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, NOW())
-    ON CONFLICT (attempt_id, question_id) DO UPDATE SET
-      selected_option_id = EXCLUDED.selected_option_id,
-      selected_label = EXCLUDED.selected_label,
-      is_flagged = EXCLUDED.is_flagged,
-      answered_at = NOW()
-  `,
-    [institutionId, attemptId, input.questionId, input.selectedOptionId || null, selectedLabel, isFlagged]
-  );
-
-  return {
-    questionId: input.questionId,
-    selectedOptionId: input.selectedOptionId || null,
-    selectedLabel: (selectedLabel as OptionLabel) || null,
-    isFlagged,
-  };
+  if (!answer.question_exists) throw new ServiceError('Invalid question for this exam.', 400);
+  if (selectedOptionId && !answer.label) throw new ServiceError('Invalid option for this question.', 400);
+  return { questionId: input.questionId, selectedOptionId, selectedLabel: answer.label, isFlagged };
 }
 
 // -----------------------------------------------------------------------------
@@ -1087,7 +1058,7 @@ export async function submitExamAttempt(
       FROM exam_attempts ea
       JOIN exams e ON e.id = ea.exam_id
       WHERE ea.id = $1 AND ea.institution_id = $2
-      FOR UPDATE
+      FOR UPDATE OF ea FOR SHARE OF e
     `;
     const params: unknown[] = [attemptId, institutionId];
 
@@ -1097,7 +1068,7 @@ export async function submitExamAttempt(
         FROM exam_attempts ea
         JOIN exams e ON e.id = ea.exam_id
         WHERE ea.id = $1 AND ea.institution_id = $2 AND ea.student_id = $3
-        FOR UPDATE
+        FOR UPDATE OF ea FOR SHARE OF e
       `;
       params.push(studentId);
     }
@@ -1131,34 +1102,16 @@ export async function submitExamAttempt(
       };
     }
 
-    // 2. Fetch all questions with marks and correct option IDs
+    // Read the answer key and saved responses together while the attempt is locked.
     const questionsRes = await client.query(
-      `
-      SELECT 
-        q.id AS question_id,
-        q.marks,
-        qo.id AS correct_option_id
-      FROM questions q
-      JOIN question_options qo ON qo.question_id = q.id AND qo.is_correct = TRUE
-      WHERE q.exam_id = $1 AND q.institution_id = $2
-    `,
-      [attempt.exam_id, institutionId]
+      `SELECT q.marks, qo.id AS correct_option_id, sa.selected_option_id
+       FROM questions q
+       JOIN question_options qo ON qo.question_id = q.id AND qo.is_correct
+       LEFT JOIN student_answers sa
+         ON sa.question_id = q.id AND sa.attempt_id = $3 AND sa.institution_id = q.institution_id
+       WHERE q.exam_id = $1 AND q.institution_id = $2`,
+      [attempt.exam_id, institutionId, attemptId],
     );
-
-    // 3. Fetch all student answers for this attempt
-    const answersRes = await client.query(
-      `
-      SELECT question_id, selected_option_id
-      FROM student_answers
-      WHERE attempt_id = $1 AND institution_id = $2
-    `,
-      [attemptId, institutionId]
-    );
-
-    const answersMap = new Map<string, string | null>();
-    for (const a of answersRes.rows) {
-      answersMap.set(a.question_id, a.selected_option_id);
-    }
 
     // 4. Compute score deterministically
     const negativeMarking = Number(attempt.negative_marking || 0);
@@ -1169,7 +1122,7 @@ export async function submitExamAttempt(
 
     for (const q of questionsRes.rows) {
       const qMarks = Number(q.marks);
-      const selectedOpt = answersMap.get(q.question_id);
+      const selectedOpt = q.selected_option_id;
 
       if (!selectedOpt) {
         unansweredCount += 1;

@@ -1,3 +1,4 @@
+import { publishProctoringEvents, redisProctoringEnabled } from './proctoring-pubsub';
 /**
  * DI Test v0.5.1 — Central Proctoring Event Service
  * 
@@ -119,6 +120,17 @@ export function validateProctoringEventInput(
       throw new ServiceError('Invalid metadata. Must be a key-value object.', 400);
     }
     normalizedMetadata = { ...metadata };
+    if (!caller.isTrustedService && caller.role === 'STUDENT') {
+      // Keep candidate-supplied telemetry scalar and scoped to established labels.
+      const labels = new Set(['frameWidth', 'frameHeight', 'angle', 'warning', 'source', 'testTag', 'client_event_id']);
+      normalizedMetadata = Object.fromEntries(Object.entries(normalizedMetadata).filter(([key, value]) =>
+        labels.has(key) && (typeof value === 'number' && Number.isFinite(value) ||
+          typeof value === 'string' && /^[a-zA-Z0-9_. -]{1,80}$/.test(value)),
+      ));
+    } else if (!caller.isTrustedService) {
+      delete normalizedMetadata.observationSource;
+      delete normalizedMetadata.evidenceChangedAt;
+    }
   }
 
   // 9. Timestamps normalization
@@ -173,7 +185,8 @@ function mapRowToRecord(row: Record<string, unknown>): ProctoringEventRecord {
 export async function createProctoringEvent(
   input: CreateProctoringEventInput,
   caller: EventCallerContext,
-  poolOverride?: Pool
+  poolOverride?: Pool,
+  acceptedObservationAt?: Date,
 ): Promise<ProctoringEventResult> {
   // 1. Feature flag check: If proctoring is disabled, safely bypass persistence
   if (!isProctoringFeatureEnabled()) {
@@ -194,7 +207,7 @@ export async function createProctoringEvent(
 
   // 2. Validate attempt ownership and tenant isolation
   const attemptRes = await pool.query(
-    `SELECT id, institution_id, student_id, status
+    `SELECT id, institution_id, student_id, exam_id, status, expires_at, submitted_at, expires_at > NOW() AS unexpired
      FROM exam_attempts
      WHERE id = $1`,
     [input.attemptId]
@@ -218,7 +231,9 @@ export async function createProctoringEvent(
     }
 
     // Active attempt validation: Events can only be logged for in-progress attempts
-    if (attempt.status !== 'IN_PROGRESS') {
+    const acceptedWhileActive = caller.isTrustedService && acceptedObservationAt &&
+      acceptedObservationAt <= attempt.expires_at && (!attempt.submitted_at || acceptedObservationAt <= attempt.submitted_at);
+    if (!acceptedWhileActive && (attempt.status !== 'IN_PROGRESS' || (caller.isTrustedService && !attempt.unexpired))) {
       throw new ServiceError('Proctoring events can only be logged for active attempts.', 400);
     }
   }
@@ -228,6 +243,10 @@ export async function createProctoringEvent(
 
   // 4. Duplicate handling & idempotency
   const idempotencyKey = input.idempotencyKey || (validated.metadata.client_event_id as string) || null;
+  if (idempotencyKey !== null &&
+      (typeof idempotencyKey !== 'string' || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(idempotencyKey))) {
+    throw new ServiceError('Invalid event idempotency key.', 400);
+  }
 
   if (idempotencyKey) {
     const existingByIdempotency = await pool.query(
@@ -274,7 +293,7 @@ export async function createProctoringEvent(
 
   // 6. Persist into proctoring_events
   const insertRes = await pool.query(
-    `INSERT INTO proctoring_events (
+    `WITH saved AS (INSERT INTO proctoring_events (
        institution_id,
        attempt_id,
        event_type,
@@ -288,7 +307,19 @@ export async function createProctoringEvent(
        metadata,
        created_at
      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-     RETURNING *`,
+     RETURNING *), notification AS (
+     SELECT saved.*, json_build_object(
+       'examId', $13::uuid, 'institutionId', saved.institution_id,
+       'id', saved.id, 'attemptId', saved.attempt_id, 'eventType', saved.event_type,
+       'severity', saved.severity, 'durationMs', saved.duration_ms,
+       'serverCreatedAt', saved.server_created_at,
+       'recovered', COALESCE(saved.metadata->'isRecovery' = 'true'::jsonb, false),
+       'evidenceId', saved.evidence_id
+     )::text AS notification
+     FROM saved)
+     SELECT notification.*, CASE WHEN NOT $14::boolean
+       THEN pg_notify('di_proctoring_event', notification.notification) END
+     FROM notification`,
     [
       attempt.institution_id,
       input.attemptId,
@@ -302,9 +333,12 @@ export async function createProctoringEvent(
       input.evidenceId || null,
       JSON.stringify(validated.metadata),
       serverCreatedAt.toISOString(),
+      attempt.exam_id,
+      redisProctoringEnabled(),
     ]
   );
 
+  await publishProctoringEvents(insertRes.rows);
   const record = mapRowToRecord(insertRes.rows[0]);
 
   return {

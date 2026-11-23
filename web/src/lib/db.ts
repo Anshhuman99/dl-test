@@ -113,18 +113,11 @@ export function getDatabasePoolConfig(): PoolConfig {
 declare global {
   var __diTestPgPool: Pool | undefined;
 }
-let __prodPgPool: Pool | undefined;
-
 export function getDatabasePool(): Pool {
-  if (process.env.NODE_ENV === 'production') {
-    if (!__prodPgPool) {
-      __prodPgPool = new Pool(getDatabasePoolConfig());
-    }
-    return __prodPgPool;
-  }
-
   if (!globalThis.__diTestPgPool) {
-    globalThis.__diTestPgPool = new Pool(getDatabasePoolConfig());
+    const pool = new Pool(getDatabasePoolConfig());
+    pool.on('error', error => console.warn(sanitizeDatabaseError(error)));
+    globalThis.__diTestPgPool = pool;
   }
 
   return globalThis.__diTestPgPool;
@@ -183,10 +176,6 @@ export async function closeDatabasePool(): Promise<void> {
   if (globalThis.__diTestPgPool) {
     await globalThis.__diTestPgPool.end();
     globalThis.__diTestPgPool = undefined;
-  }
-  if (__prodPgPool) {
-    await __prodPgPool.end();
-    __prodPgPool = undefined;
   }
 }
 

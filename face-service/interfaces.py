@@ -70,14 +70,14 @@ class DetectedFace:
     bbox: FaceBoundingBox
     landmarks: Optional[FaceLandmarks]
     confidence: float  # 0.0 to 100.0
-    quality: FaceQuality
+    quality: Optional[FaceQuality]
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bbox": self.bbox.to_dict(),
             "landmarks": self.landmarks.to_dict() if self.landmarks else None,
             "confidence": round(self.confidence, 2),
-            "quality": self.quality.to_dict(),
+            "quality": self.quality.to_dict() if self.quality else None,
         }
 
 

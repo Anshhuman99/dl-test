@@ -1,5 +1,7 @@
 'use client';
 
+import { LocalDateTime } from '../LocalDateTime';
+
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -96,7 +98,7 @@ export function StudentExamsList({ initialExams }: { initialExams: StudentExamSu
 
                   {exam.startsAt && exam.endsAt && (
                     <p className="text-xs text-neutral-500">
-                      Window: {new Date(exam.startsAt).toLocaleString()} – {new Date(exam.endsAt).toLocaleString()}
+                      Window: <LocalDateTime value={exam.startsAt} /> – <LocalDateTime value={exam.endsAt} />
                     </p>
                   )}
                 </div>

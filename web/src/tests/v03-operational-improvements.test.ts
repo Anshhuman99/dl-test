@@ -1,3 +1,4 @@
+import { version } from '../../package.json';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Pool } from 'pg';
 import { NextRequest } from 'next/server';
@@ -78,7 +79,7 @@ describe('v0.3 Phase 6: Operational Improvements', () => {
 
       const data = await response.json();
       expect(data.status).toBe('ok');
-      expect(['0.3.0', '0.4.0', '0.5.2']).toContain(data.version);
+      expect(data.version).toBe(version);
       expect(data.database.status).toBe('connected');
       expect(typeof data.database.latencyMs).toBe('number');
       expect(data.database.latencyMs).toBeGreaterThanOrEqual(0);

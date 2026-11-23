@@ -356,7 +356,9 @@ export async function getLiveProctorData(
   const pool = getDatabasePool();
 
   const examRes = await pool.query(
-    `SELECT title, total_marks FROM exams WHERE id = $1 AND institution_id = $2`,
+    `SELECT e.title, e.total_marks, (
+       SELECT count(*) FROM questions q WHERE q.exam_id = e.id AND q.institution_id = e.institution_id
+     ) AS total_q FROM exams e WHERE e.id = $1 AND e.institution_id = $2`,
     [examId, institutionId]
   );
 
@@ -366,11 +368,7 @@ export async function getLiveProctorData(
 
   const exam = examRes.rows[0];
 
-  const qCountRes = await pool.query(
-    `SELECT COUNT(*) AS total_q FROM questions WHERE exam_id = $1 AND institution_id = $2`,
-    [examId, institutionId]
-  );
-  const totalQuestions = Number(qCountRes.rows[0]?.total_q || 0);
+  const totalQuestions = Number(exam.total_q);
 
   const candidatesRes = await pool.query(
     `

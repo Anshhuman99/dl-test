@@ -4,37 +4,23 @@ import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import type { AttemptDetail, OptionLabel, StudentSavedAnswer, SecurityEventType } from '@/lib/exam-types';
 import { Confirmation } from '../exams/AuthoringControls';
+import { FaceReverificationPrompt } from './FaceReverificationPrompt';
+import { WebcamObservation } from './WebcamObservation';
+import type { EvidenceMode } from '@/lib/biometric-privacy';
 
-interface QueuedAnswerAction {
-  questionId: string;
-  selectedOptionId: string | null;
-  selectedLabel: OptionLabel | null;
-  isFlagged: boolean;
-  timestamp: number;
-}
+import { readPendingAnswers, writePendingAnswers, type QueuedAnswerAction } from '@/lib/pending-answers';
 
-function getInitialPendingQueue(attemptId: string): QueuedAnswerAction[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const stored = localStorage.getItem(`di_pending_${attemptId}`);
-    if (stored) {
-      const parsed = JSON.parse(stored);
-      if (Array.isArray(parsed)) return parsed;
-    }
-  } catch {
-    // Ignore localStorage access issues
-  }
-  return [];
-}
-
-export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetail }) {
+export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidenceMode }: {
+  initialAttempt: AttemptDetail;
+  webcamIntervalMs?: number | null;
+  webcamEvidenceMode?: EvidenceMode;
+}) {
   const router = useRouter();
   const attempt = initialAttempt;
   const [currentIdx, setCurrentIdx] = useState(0);
   const [answers, setAnswers] = useState<Record<string, StudentSavedAnswer>>(initialAttempt.answers);
   const [remainingSeconds, setRemainingSeconds] = useState(initialAttempt.remainingSeconds);
   const [submitting, setSubmitting] = useState(false);
-  const [savingAnswer, setSavingAnswer] = useState(false);
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [error, setError] = useState('');
@@ -44,47 +30,48 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
   // Network & Persistence State
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
-  const [pendingQueue, setPendingQueue] = useState<QueuedAnswerAction[]>(() =>
-    getInitialPendingQueue(attempt.id)
-  );
-  const pendingQueueCount = pendingQueue.length;
-
-  const isSyncingRef = useRef<boolean>(false);
+  const [pendingQueueCount, setPendingQueueCount] = useState(0);
+  const pendingQueue = useRef<QueuedAnswerAction[]>([]);
+  const queueReady = useRef<Promise<void> | null>(null);
+  const pendingWrite = useRef<Promise<void> | null>(null);
+  const syncInProgress = useRef<Promise<void> | null>(null);
+  const submittingRef = useRef(false);
+  const attemptLocked = useRef(false);
   const lastBlurRef = useRef<number>(0);
+  const monitoringStream = useRef<MediaStream | null>(null);
 
   const questions = attempt.questions;
   const currentQ = questions[currentIdx];
 
-  // Helper to persist pending queue
   const persistPending = useCallback((queue: QueuedAnswerAction[]) => {
-    try {
-      localStorage.setItem(`di_pending_${attempt.id}`, JSON.stringify(queue));
-    } catch {
-      // Ignore localStorage errors
-    }
+    pendingQueue.current = queue;
+    const write = writePendingAnswers(attempt.id, queue);
+    pendingWrite.current = write;
+    return write.then(() => {
+      if (pendingWrite.current === write) setPendingQueueCount(queue.length);
+    });
   }, [attempt.id]);
 
-  // Synchronize queued answers to server
-  const flushPendingQueue = useCallback(async () => {
-    if (isSyncingRef.current) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const lockAttempt = useCallback((message: string) => {
+    if (attemptLocked.current) return;
+    attemptLocked.current = true;
+    setError(message);
+    router.refresh();
+  }, [router]);
 
-    isSyncingRef.current = true;
-    setIsSyncing(true);
+  const flushPendingQueue = useCallback(() => {
+    if (syncInProgress.current) return syncInProgress.current;
+    if (attemptLocked.current || !navigator.onLine || !pendingQueue.current.length) return;
 
-    try {
-      setPendingQueue((prevQueue) => {
-        if (prevQueue.length === 0) return prevQueue;
-        return [...prevQueue];
-      });
-
-      // Process items iteratively from storage
-      const currentStored = getInitialPendingQueue(attempt.id);
-      const remaining: QueuedAnswerAction[] = [];
-
-      for (let i = 0; i < currentStored.length; i++) {
-        const action = currentStored[i];
-        try {
+    const sync = async () => {
+      setIsSyncing(true);
+      try {
+        while (!attemptLocked.current && navigator.onLine) {
+          const write = pendingWrite.current;
+          await write;
+          if (write !== pendingWrite.current) continue;
+          const [action] = pendingQueue.current;
+          if (!action) return;
           const res = await fetch(`/api/student/attempts/${attempt.id}/answers`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -94,55 +81,61 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
               isFlagged: action.isFlagged,
             }),
           });
-
           if (!res.ok) {
-            const data = await res.json().catch(() => ({}));
             if (res.status === 403) {
-              setError(data.error || 'Examination expired or locked.');
+              const data = await res.json().catch(() => ({}));
+              lockAttempt(data.error || 'Examination expired or locked.');
             }
-            // Keep current action and all subsequent actions in remaining queue
-            remaining.push(...currentStored.slice(i));
-            break;
+            return;
           }
-        } catch {
-          // Network failure, retain remaining
-          remaining.push(...currentStored.slice(i));
-          break;
+          // A newer selection for this question may have arrived during the request.
+          await persistPending(pendingQueue.current.filter(item => item !== action));
         }
+      } catch {
+        // The next online event or retry will drain the persisted queue.
+      } finally {
+        setIsSyncing(false);
       }
+    };
 
-      persistPending(remaining);
-      setPendingQueue(remaining);
-    } finally {
-      isSyncingRef.current = false;
-      setIsSyncing(false);
-    }
-  }, [attempt.id, persistPending]);
+    syncInProgress.current = sync().finally(() => { syncInProgress.current = null; });
+    return syncInProgress.current;
+  }, [attempt.id, lockAttempt, persistPending]);
 
-  // Listen to online/offline state
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      flushPendingQueue();
+      void flushPendingQueue();
     };
-
-    const handleOffline = () => {
-      setIsOnline(false);
+    const handleOffline = () => setIsOnline(false);
+    let active = true;
+    const restore = async () => {
+      const queued = await readPendingAnswers(attempt.id);
+      if (!active) return;
+      pendingQueue.current = queued;
+      setPendingQueueCount(queued.length);
+      if (queued.length) {
+        setAnswers(previous => ({ ...previous, ...Object.fromEntries(queued.map(action => [
+          action.questionId, {
+            questionId: action.questionId,
+            selectedOptionId: action.selectedOptionId,
+            selectedLabel: action.selectedLabel,
+            isFlagged: action.isFlagged,
+          },
+        ])) }));
+      }
+      if (navigator.onLine) handleOnline();
+      else handleOffline();
     };
-
+    queueReady.current = restore();
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
-
-    const syncInterval = setInterval(() => {
-      const stored = getInitialPendingQueue(attempt.id);
-      if (stored.length > 0) {
-        flushPendingQueue();
-      }
-    }, 8000);
+    const syncInterval = setInterval(() => void flushPendingQueue(), 8000);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      active = false;
       clearInterval(syncInterval);
     };
   }, [attempt.id, flushPendingQueue]);
@@ -158,6 +151,10 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
         });
         if (res.ok) {
           const data = await res.json();
+          if (data.isDisqualified) {
+            lockAttempt('Exam attempt disqualified.');
+            return;
+          }
           if (data.integrityScore !== undefined) {
             setIntegrityScore(data.integrityScore);
           }
@@ -171,7 +168,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
         // Suppress client network errors during security reporting
       }
     },
-    [attempt.id]
+    [attempt.id, lockAttempt]
   );
 
   // Setup security listeners
@@ -289,11 +286,11 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
     return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
   };
 
-  // Queue an answer action for resilient persistence
   const enqueueAnswerAction = useCallback(async (action: QueuedAnswerAction) => {
-    // 1. Immediately apply to local state so UI updates instantly
-    setAnswers((prev) => ({
-      ...prev,
+    await queueReady.current;
+    if (attemptLocked.current || submittingRef.current) return;
+    setAnswers(previous => ({
+      ...previous,
       [action.questionId]: {
         questionId: action.questionId,
         selectedOptionId: action.selectedOptionId,
@@ -302,43 +299,9 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
       },
     }));
 
-    // 2. Try direct network call if online
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
-      setSavingAnswer(true);
-      try {
-        const res = await fetch(`/api/student/attempts/${attempt.id}/answers`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            questionId: action.questionId,
-            selectedOptionId: action.selectedOptionId,
-            isFlagged: action.isFlagged,
-          }),
-        });
-
-        if (res.ok) {
-          setSavingAnswer(false);
-          return;
-        }
-      } catch {
-        // Fall back to queue
-      } finally {
-        setSavingAnswer(false);
-      }
-    }
-
-    // 3. Fallback: add to queue and persist
-    setPendingQueue((prev) => {
-      const filtered = prev.filter((a) => a.questionId !== action.questionId);
-      const updated = [...filtered, action];
-      persistPending(updated);
-      return updated;
-    });
-
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
-      flushPendingQueue();
-    }
-  }, [attempt.id, flushPendingQueue, persistPending]);
+    await persistPending([...pendingQueue.current.filter(item => item.questionId !== action.questionId), action]);
+    await flushPendingQueue();
+  }, [flushPendingQueue, persistPending]);
 
   // Save or Update an option selection
   const handleSelectOption = useCallback(async (optionId: string, label: OptionLabel) => {
@@ -453,18 +416,21 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
 
   // Manual Submit
   const handleManualSubmit = async () => {
-    if (pendingQueue.length > 0) {
-      await flushPendingQueue();
-      const remaining = getInitialPendingQueue(attempt.id);
-      if (remaining.length > 0) {
-        setError(
-          'Network connection lost. Some answers are waiting to synchronize. Please check your network connection before submitting.'
-        );
-        return;
+    if (attemptLocked.current || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+
+    await queueReady.current;
+    await flushPendingQueue();
+    if (attemptLocked.current || pendingQueue.current.length) {
+      submittingRef.current = false;
+      setSubmitting(false);
+      if (!attemptLocked.current) {
+        setError('Some answers are waiting to synchronize. Check your connection before submitting.');
       }
+      return;
     }
 
-    setSubmitting(true);
     setError('');
     try {
       const res = await fetch(`/api/student/attempts/${attempt.id}/submit`, {
@@ -482,6 +448,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
       router.push(`/dashboard/student/cbt/${attempt.id}/result`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Error submitting examination.');
+      submittingRef.current = false;
       setSubmitting(false);
       setShowSubmitConfirm(false);
     }
@@ -610,6 +577,16 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
         </div>
       )}
 
+      {attempt.status === 'IN_PROGRESS' && remainingSeconds > 0 && !submitting && (
+        <>
+          {webcamIntervalMs && (
+            <WebcamObservation key={`webcam-${attempt.id}`} attemptId={attempt.id}
+              intervalMs={webcamIntervalMs} streamRef={monitoringStream} initialEvidenceMode={webcamEvidenceMode} />
+          )}
+          <FaceReverificationPrompt key={`verification-${attempt.id}`} attemptId={attempt.id} monitoringStream={monitoringStream} />
+        </>
+      )}
+
       {/* Main Content Area */}
       <div className="flex-1 max-w-7xl w-full mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left / Main Question Area (8 cols) */}
@@ -656,7 +633,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                     <button
                       key={opt.id}
                       type="button"
-                      disabled={savingAnswer}
+                      disabled={submitting}
                       onClick={() => handleSelectOption(opt.id, opt.label)}
                       className={`w-full text-left flex items-center justify-between gap-4 rounded-xl border p-4 transition cursor-pointer ${
                         isSelected
@@ -694,7 +671,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
               <button
                 type="button"
                 className="rounded-lg border border-neutral-700 px-4 py-2 text-sm font-medium hover:bg-neutral-800 text-neutral-300 transition cursor-pointer disabled:opacity-40"
-                disabled={!answers[currentQ?.id]?.selectedOptionId || savingAnswer}
+                disabled={!answers[currentQ?.id]?.selectedOptionId || submitting}
                 onClick={handleClearAnswer}
                 title="Clear selected option (C or Delete)"
               >
@@ -707,7 +684,7 @@ export function CbtExamPlayer({ initialAttempt }: { initialAttempt: AttemptDetai
                     ? 'border-amber-600 bg-amber-950/40 text-amber-300'
                     : 'border-neutral-700 text-neutral-300 hover:bg-neutral-800'
                 }`}
-                disabled={savingAnswer}
+                disabled={submitting}
                 onClick={handleToggleFlag}
                 title="Mark question for review (M or F)"
               >

@@ -16,6 +16,16 @@ import sys
 import os
 import json
 import base64
+import ssl
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore, Condition
+from time import process_time
+
+import cv2
+
+cv2.setNumThreads(1)
+from PIL import Image
 from typing import Dict, Any, Optional
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
@@ -23,6 +33,7 @@ from interfaces import BiometricTemplate
 from provider import ModularFaceRecognitionProvider
 from calibrator import ThresholdCalibrator
 from security import verify_service_token, mask_biometric_log_data, log_safe
+from observation import load_landmark_model, observe_frame
 
 # Initialize global provider instance
 active_provider_name = os.environ.get("FACE_PROVIDER", "buffalo_l")
@@ -132,11 +143,18 @@ def verify_images(ref_data: str, cand_data: str, context: Optional[Dict[str, Any
 # ---------------------------------------------------------------------------
 
 class FaceServiceRequestHandler(BaseHTTPRequestHandler):
-    def _send_json(self, status_code: int, data: Dict[str, Any]):
+    protocol_version = "HTTP/1.1"
+
+    def _overloaded(self):
+        self._send_json(503, {"error": "Face processing capacity is temporarily full"}, retry_after="1")
+
+    def _send_json(self, status_code: int, data: Dict[str, Any], retry_after=None):
         body = json.dumps(data).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if retry_after:
+            self.send_header("Retry-After", retry_after)
         self.end_headers()
         self.wfile.write(body)
 
@@ -156,6 +174,8 @@ class FaceServiceRequestHandler(BaseHTTPRequestHandler):
                 "dimension": _provider.embedder.dimension,
                 "licence": _provider.embedder.licence,
                 "licence_status": _provider.embedder.licence_status,
+                "inference": self.server.inference.metrics(),
+                "process_cpu_seconds": round(process_time(), 3),
             })
         elif self.path == "/model-info":
             self._send_json(200, {
@@ -174,28 +194,67 @@ class FaceServiceRequestHandler(BaseHTTPRequestHandler):
         elif self.path == "/calibrate":
             global _cached_calibration
             if _cached_calibration is None:
-                _cached_calibration = _calibrator.run_calibration()
+                if not self.server.inference.acquire(False):
+                    self._overloaded()
+                    return
+                try:
+                    _cached_calibration = _calibrator.run_calibration()
+                finally:
+                    self.server.inference.release(False)
             self._send_json(200, _cached_calibration)
         else:
             self._send_json(404, {"error": "Not found"})
 
     def do_POST(self):
         if not self._check_auth():
+            self.close_connection = True
             self._send_json(401, {"error": "Unauthorized face-service request: invalid service token"})
             return
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        post_data = self.rfile.read(content_length).decode("utf-8")
         try:
-            payload = json.loads(post_data)
-        except json.JSONDecodeError:
-            self._send_json(400, {"error": "Malformed JSON"})
+            content_length = int(self.headers.get("Content-Length", 0))
+            maximum = 180_000 if self.path == "/observe" else 4_200_000
+            if not 0 < content_length <= maximum or self.headers.get("Transfer-Encoding"):
+                raise ValueError("Invalid request size")
+            payload = json.loads(self.rfile.read(content_length))
+            if not isinstance(payload, dict):
+                raise ValueError("Expected an object")
+        except (ValueError, UnicodeError):
+            self.close_connection = True
+            self._send_json(400, {"error": "Invalid face request"})
             return
 
+        priority = self.path in ("/verify", "/enroll")
+        if not self.server.inference.acquire(priority):
+            self._overloaded()
+            return
+        try:
+            self._process(payload)
+        finally:
+            self.server.inference.release(priority)
+
+    def _process(self, payload):
         if self.path == "/detect":
             image_data = payload.get("image", "")
             res = detect_face(image_data)
             self._send_json(200, res)
+
+        elif self.path == "/observe":
+            try:
+                image = payload.get("image") if isinstance(payload, dict) else None
+                if not isinstance(image, str):
+                    raise ValueError("Missing webcam frame")
+                landmarks = payload.get("include_landmarks", True)
+                if not isinstance(landmarks, bool):
+                    raise ValueError("Invalid landmark option")
+                observation = observe_frame(_provider, get_image_bytes(image), include_landmarks=landmarks)
+            except (ValueError, OSError, Image.DecompressionBombError):
+                self._send_json(400, {"error": "Invalid webcam frame"})
+                return
+            except Exception:
+                self._send_json(503, {"error": "Webcam analysis unavailable"})
+                return
+            self._send_json(200, observation)
 
         elif self.path == "/enroll":
             image_data = payload.get("image") or payload.get("photo_data", "")
@@ -239,10 +298,113 @@ class FaceServiceRequestHandler(BaseHTTPRequestHandler):
         sys.stderr.write(f"[HTTP] {format % args}\n")
 
 
+class InferenceCapacity:
+    """Bound CPU work and reserve one slot for full identity checks."""
+    def __init__(self, workers):
+        self.workers = workers
+        self.active = 0
+        self.routine = 0
+        self.waiting_identity = 0
+        self.waiting_routine = 0
+        self.rejected = 0
+        self.changed = Condition()
+
+    def acquire(self, priority):
+        with self.changed:
+            if priority and self.waiting_identity < 12:
+                self.waiting_identity += 1
+                try:
+                    ready = self.changed.wait_for(lambda: self.active < self.workers, timeout=2)
+                finally:
+                    self.waiting_identity -= 1
+            elif not priority and self.waiting_routine < self.workers:
+                self.waiting_routine += 1
+                try:
+                    ready = self.changed.wait_for(
+                        lambda: self.active < self.workers and
+                        self.routine < max(1, self.workers - 1) and not self.waiting_identity,
+                        timeout=1.5,
+                    )
+                finally:
+                    self.waiting_routine -= 1
+            else:
+                ready = False
+            if not ready:
+                self.rejected += 1
+                return False
+            self.active += 1
+            if not priority:
+                self.routine += 1
+            return True
+
+    def release(self, priority):
+        with self.changed:
+            self.active -= 1
+            if not priority:
+                self.routine -= 1
+            self.changed.notify_all()
+
+    def metrics(self):
+        with self.changed:
+            return {"workers": self.workers, "active": self.active, "routine": self.routine,
+                    "waiting_identity": self.waiting_identity, "waiting_routine": self.waiting_routine,
+                    "rejected": self.rejected}
+
+
+class FaceHTTPServer(HTTPServer):
+    # Bounded socket threads allow HTTP/1.1 reuse without tying up inference slots.
+    request_queue_size = 256
+
+    def __init__(self, address, tls_context, workers):
+        self.tls_context = tls_context
+        self.inference = InferenceCapacity(workers)
+        self.connections = ThreadPoolExecutor(max_workers=64)
+        self.slots = BoundedSemaphore(64)
+        super().__init__(address, FaceServiceRequestHandler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        self.connections.submit(self.serve_connection, request, client_address)
+
+    def serve_connection(self, request, client_address):
+        try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            request.settimeout(15)
+            if self.tls_context is not None:
+                request = self.tls_context.wrap_socket(request, server_side=True)
+            self.finish_request(request, client_address)
+        except OSError:
+            # A client may disconnect while it waits for inference.
+            pass
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            self.slots.release()
+
+    def server_close(self):
+        super().server_close()
+        self.connections.shutdown(wait=True)
+
+
 def run_server(port: int = 8000):
-    server_address = ("0.0.0.0", port)
-    httpd = HTTPServer(server_address, FaceServiceRequestHandler)
-    print(f"DI Test Face Verification Service (v0.5.2) running on http://localhost:{port}")
+    context = None
+    cert = os.environ.get("FACE_SERVICE_TLS_CERT_FILE")
+    key = os.environ.get("FACE_SERVICE_TLS_KEY_FILE")
+    if cert or key:
+        if not (cert and key):
+            raise RuntimeError("Both face service TLS certificate and key paths are required")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+    model_dir = getattr(_provider, "models_dir", None)
+    if model_dir:
+        load_landmark_model(os.path.join(model_dir, "1k3d68.onnx"))
+    workers = max(1, min(8, int(os.environ.get("FACE_SERVICE_WORKERS", "4"))))
+    httpd = FaceHTTPServer((os.environ.get("FACE_SERVICE_BIND_HOST", "0.0.0.0"), port), context, workers)
+    scheme = "https" if cert else "http"
+    print(f"DI Test Face Verification Service running on {scheme}://localhost:{port}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

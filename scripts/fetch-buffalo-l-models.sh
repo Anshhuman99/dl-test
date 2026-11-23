@@ -17,7 +17,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODELS_DIR="${REPO_ROOT}/face-service/models/buffalo_l"
 
-REQUIRED=("det_10g.onnx" "w600k_r50.onnx")
+REQUIRED=("det_10g.onnx" "w600k_r50.onnx" "1k3d68.onnx")
 
 echo "==> Target model directory: ${MODELS_DIR}"
 

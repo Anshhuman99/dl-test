@@ -1,5 +1,7 @@
 'use client';
 
+import { LocalDateTime } from '../LocalDateTime';
+
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -242,19 +244,19 @@ export function ExamEditor({ initialExam }: { initialExam: ExamDetail }) {
             <div>
               <dt className="text-neutral-400">Scheduled Start</dt>
               <dd className="font-medium text-neutral-200">
-                {exam.startsAt ? new Date(exam.startsAt).toLocaleString() : 'Unscheduled'}
+                {exam.startsAt ? <LocalDateTime value={exam.startsAt} /> : 'Unscheduled'}
               </dd>
             </div>
             <div>
               <dt className="text-neutral-400">Scheduled End</dt>
               <dd className="font-medium text-neutral-200">
-                {exam.endsAt ? new Date(exam.endsAt).toLocaleString() : 'Unscheduled'}
+                {exam.endsAt ? <LocalDateTime value={exam.endsAt} /> : 'Unscheduled'}
               </dd>
             </div>
             <div>
               <dt className="text-neutral-400">Published At</dt>
               <dd className="font-medium text-neutral-200">
-                {exam.publishedAt ? new Date(exam.publishedAt).toLocaleString() : '—'}
+                {exam.publishedAt ? <LocalDateTime value={exam.publishedAt} /> : '—'}
               </dd>
             </div>
           </dl>

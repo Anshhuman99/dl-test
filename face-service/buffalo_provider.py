@@ -27,6 +27,7 @@ from typing import Dict, Any, List, Optional, Tuple
 
 import cv2
 import insightface
+import onnxruntime
 from insightface.model_zoo import get_model
 from insightface.utils import face_align
 
@@ -63,6 +64,15 @@ DEFAULT_BUFFALO_L_THRESHOLD_UNCERTAIN = 0.35
 BUFFALO_L_THRESHOLD_MATCH = float(os.environ.get("BUFFALO_L_THRESH_MATCH", str(DEFAULT_BUFFALO_L_THRESHOLD_MATCH)))
 BUFFALO_L_THRESHOLD_UNCERTAIN = float(os.environ.get("BUFFALO_L_THRESH_UNCERTAIN", str(DEFAULT_BUFFALO_L_THRESHOLD_UNCERTAIN)))
 
+def load_inference_model(path, providers):
+    options = onnxruntime.SessionOptions()
+    options.intra_op_num_threads = max(1, int(os.environ.get("FACE_SERVICE_ORT_THREADS", "1")))
+    options.inter_op_num_threads = 1
+    options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    return get_model(path, providers=providers, sess_options=options)
+
 
 class BuffaloLFaceDetector(FaceDetector):
     """
@@ -84,7 +94,7 @@ class BuffaloLFaceDetector(FaceDetector):
 
         self.model_path = model_path
         self.providers = providers or ["CPUExecutionProvider"]
-        self.detector = get_model(model_path, providers=self.providers)
+        self.detector = load_inference_model(model_path, self.providers)
         self.detector.prepare(ctx_id=0, input_size=(640, 640), det_thresh=0.50)
         log_safe(f"Loaded SCRFD detector from {model_path} with providers {self.providers}")
 
@@ -93,14 +103,16 @@ class BuffaloLFaceDetector(FaceDetector):
             rgb = decode_image_bytes(image_bytes)
         except Exception:
             return []
+        return self.detect_image(rgb)
 
+    def detect_image(self, rgb: np.ndarray, input_size: Optional[Tuple[int, int]] = None, *, assess_quality: bool = True) -> List[DetectedFace]:
         if rgb is None or rgb.size == 0 or rgb.shape[0] < 20 or rgb.shape[1] < 20:
             return []
 
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
         # Run SCRFD detection
-        bboxes, kpss = self.detector.detect(bgr, max_num=0, metric="default")
+        bboxes, kpss = self.detector.detect(bgr, input_size=input_size, max_num=0, metric="default")
 
         # If SCRFD detects no face, return empty list. No synthetic fallback permitted.
         if bboxes is None or len(bboxes) == 0:
@@ -130,9 +142,11 @@ class BuffaloLFaceDetector(FaceDetector):
                 )
 
             # Crop for quality evaluation
-            crop = rgb[by:by + h, bx:bx + w]
-            gray_crop = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.size > 0 else np.zeros((16, 16), dtype=np.uint8)
-            quality = compute_face_quality(gray_crop)
+            quality = None
+            if assess_quality:
+                crop = rgb[by:by + h, bx:bx + w]
+                gray_crop = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.size > 0 else np.zeros((16, 16), dtype=np.uint8)
+                quality = compute_face_quality(gray_crop)
 
             detected_faces.append(
                 DetectedFace(
@@ -207,7 +221,7 @@ class BuffaloLFaceEmbedder(FaceEmbedder):
 
         self.model_path = model_path
         self.providers = providers or ["CPUExecutionProvider"]
-        self.recognizer = get_model(model_path, providers=self.providers)
+        self.recognizer = load_inference_model(model_path, self.providers)
         self.recognizer.prepare(ctx_id=0)
 
         self._dim = 512

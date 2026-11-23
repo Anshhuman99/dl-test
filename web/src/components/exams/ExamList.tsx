@@ -1,5 +1,7 @@
 'use client';
 
+import { LocalDateTime } from '../LocalDateTime';
+
 import { useState } from 'react';
 import Link from 'next/link';
 import type { ExamInput, ExamSummary } from '@/lib/exam-types';
@@ -106,7 +108,7 @@ export function ExamList({ initialExams }: { initialExams: ExamSummary[] }) {
                 </p>
                 {exam.startsAt && exam.endsAt && (
                   <p className="text-xs text-neutral-400">
-                    Window: {new Date(exam.startsAt).toLocaleString()} – {new Date(exam.endsAt).toLocaleString()}
+                    Window: <LocalDateTime value={exam.startsAt} /> – <LocalDateTime value={exam.endsAt} />
                   </p>
                 )}
               </div>

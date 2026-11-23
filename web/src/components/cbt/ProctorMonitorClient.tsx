@@ -3,9 +3,12 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import type { LiveProctorCandidate } from '@/lib/exam-types';
+import { useProctorEvents } from './useProctorEvents';
 
 interface ProctorMonitorClientProps {
   examId: string;
+  liveEventsEnabled: boolean;
+  canDeleteEvidence: boolean;
   initialData: {
     examTitle: string;
     totalMarks: number;
@@ -13,15 +16,17 @@ interface ProctorMonitorClientProps {
   };
 }
 
-export function ProctorMonitorClient({ examId, initialData }: ProctorMonitorClientProps) {
+export function ProctorMonitorClient({ examId, initialData, liveEventsEnabled, canDeleteEvidence }: ProctorMonitorClientProps) {
   const [candidates, setCandidates] = useState<LiveProctorCandidate[]>(initialData.candidates);
   const [examTitle] = useState(initialData.examTitle);
   const [isPolling, setIsPolling] = useState(true);
-  const [lastRefreshed, setLastRefreshed] = useState<Date>(new Date());
+  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'IN_PROGRESS' | 'SUBMITTED' | 'DISQUALIFIED' | 'NOT_STARTED'>('ALL');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const { events, online } = useProctorEvents(examId, liveEventsEnabled && isPolling);
+  const candidateNames = new Map(candidates.map(candidate => [candidate.attemptId, candidate.studentName]));
 
   const fetchLiveStatus = useCallback(async () => {
     try {
@@ -52,6 +57,20 @@ export function ProctorMonitorClient({ examId, initialData }: ProctorMonitorClie
     setTimeout(() => setNotification(null), 4000);
   };
 
+  async function removeEvidence(id: string) {
+    if (!window.confirm('Delete this saved evidence?')) return;
+    setActionLoading(id);
+    try {
+      const response = await fetch(`/api/proctoring/evidence/${id}`, { method: 'DELETE' });
+      if (!response.ok) throw new Error('Unable to delete evidence.');
+      showFeedback('Evidence deleted.');
+    } catch {
+      showFeedback('Unable to delete evidence.', 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  }
+
   // Time Extension
   const handleTimeExtension = async (attemptId: string, minutes: number, studentName: string) => {
     setActionLoading(`extending_${attemptId}`);
@@ -70,6 +89,25 @@ export function ProctorMonitorClient({ examId, initialData }: ProctorMonitorClie
       }
     } catch {
       showFeedback('Network error while granting time extension.', 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleReverification = async (attemptId: string, studentName: string) => {
+    setActionLoading(`reverification_${attemptId}`);
+    try {
+      const res = await fetch(`/api/teacher/attempts/${attemptId}/request-reverification`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showFeedback(data.error || 'Failed to request an identity check.', 'error');
+        return;
+      }
+      showFeedback(`Requested an identity check for ${studentName}.`);
+    } catch {
+      showFeedback('Network error while requesting an identity check.', 'error');
     } finally {
       setActionLoading(null);
     }
@@ -210,17 +248,17 @@ export function ProctorMonitorClient({ examId, initialData }: ProctorMonitorClie
           <button
             onClick={() => setIsPolling(!isPolling)}
             className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-              isPolling
+              online
                 ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-800 hover:bg-emerald-900/50'
                 : 'bg-neutral-800 text-neutral-400 border border-neutral-700 hover:bg-neutral-700'
             }`}
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                isPolling ? 'bg-emerald-400 animate-pulse' : 'bg-neutral-500'
+                online ? 'bg-emerald-400' : 'bg-neutral-500'
               }`}
             />
-            {isPolling ? 'Live Auto-Polling (5s)' : 'Polling Paused'}
+            {!isPolling ? 'Resume updates' : online ? 'Live · Pause updates' : 'Pause updates'}
           </button>
 
           <button
@@ -289,11 +327,53 @@ export function ProctorMonitorClient({ examId, initialData }: ProctorMonitorClie
             onChange={(e) => setSearchQuery(e.target.value)}
             className="rounded-lg border border-neutral-700 bg-neutral-800 px-3 py-1.5 text-xs text-neutral-200 placeholder-neutral-500 focus:border-indigo-500 focus:outline-none"
           />
-          <span className="text-xs text-neutral-500">
-            Updated: {lastRefreshed.toLocaleTimeString()}
-          </span>
+          {lastRefreshed && (
+            <span className="text-xs text-neutral-500">
+              Updated: {lastRefreshed.toLocaleTimeString()}
+            </span>
+          )}
         </div>
       </div>
+
+      {liveEventsEnabled && (
+        <section aria-label="Recent proctoring observations" className="rounded-xl border border-neutral-800 bg-neutral-900 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-semibold text-neutral-100">Recent observations</h2>
+            <span role="status" className="text-xs text-neutral-400">
+              {!isPolling ? 'Updates paused' : online ? 'Live' : 'Refreshing from history'}
+            </span>
+          </div>
+          {events.length ? (
+            <ol className="mt-3 max-h-72 divide-y divide-neutral-800 overflow-y-auto">
+              {events.map(event => (
+                <li key={event.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-2 text-sm">
+                  <time dateTime={event.serverCreatedAt} className="text-xs tabular-nums text-neutral-400">
+                    {new Date(event.serverCreatedAt).toLocaleTimeString()}
+                  </time>
+                  <span className="font-medium text-neutral-100">{candidateNames.get(event.attemptId) || 'Candidate'}</span>
+                  <span className="text-neutral-300">
+                    {event.eventType.replaceAll('_', ' ').toLowerCase()}{event.recovered ? ' · cleared' : ''}
+                  </span>
+                  <span className="text-xs text-neutral-400">{event.severity.toLowerCase()}</span>
+                  {event.evidenceId && (
+                    <>
+                      <a href={`/api/proctoring/evidence/${event.evidenceId}`} target="_blank" rel="noreferrer"
+                        className="text-xs text-indigo-300 hover:underline">View evidence</a>
+                      {canDeleteEvidence && (
+                        <button type="button" className="text-xs text-rose-300 hover:underline"
+                          disabled={actionLoading !== null}
+                          onClick={() => void removeEvidence(event.id)}>Delete evidence</button>
+                      )}
+                    </>
+                  )}
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="mt-2 text-sm text-neutral-400">No observations recorded.</p>
+          )}
+        </section>
+      )}
 
       {/* Candidates Table */}
       {filteredCandidates.length === 0 ? (
@@ -413,17 +493,19 @@ export function ProctorMonitorClient({ examId, initialData }: ProctorMonitorClie
                     <td className="px-4 py-3.5">
                       <span
                         className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ${
-                          candidate.faceStatus === 'MATCH'
+                          candidate.faceStatus === 'MATCH' || candidate.faceStatus === 'VERIFIED'
                             ? 'bg-emerald-950/70 text-emerald-400 border border-emerald-800'
                             : candidate.faceStatus === 'MISMATCH'
                             ? 'bg-rose-950/70 text-rose-400 border border-rose-800'
                             : 'bg-neutral-800 text-neutral-400'
                         }`}
                       >
-                        {candidate.faceStatus === 'MATCH'
+                        {candidate.faceStatus === 'MATCH' || candidate.faceStatus === 'VERIFIED'
                           ? '✅ Verified'
                           : candidate.faceStatus === 'MISMATCH'
                           ? '❌ Face Mismatch'
+                          : candidate.faceStatus === 'UNCERTAIN'
+                          ? 'Needs review'
                           : '⚪ Unverified'}
                       </span>
                     </td>
@@ -452,6 +534,15 @@ export function ProctorMonitorClient({ examId, initialData }: ProctorMonitorClie
                         <div className="flex items-center justify-end gap-1.5">
                           {isWorking && (
                             <>
+                              <button
+                                onClick={() =>
+                                  handleReverification(candidate.attemptId!, candidate.studentName)
+                                }
+                                disabled={actionLoading !== null}
+                                className="rounded bg-neutral-800 px-2 py-1 text-xs font-medium text-indigo-300 hover:bg-neutral-700 disabled:opacity-50"
+                              >
+                                Request identity check
+                              </button>
                               <button
                                 onClick={() =>
                                   handleTimeExtension(candidate.attemptId!, 5, candidate.studentName)

@@ -131,7 +131,9 @@ Open [http://localhost:3000](http://localhost:3000) to view the minimal applicat
     "status": "ok",
     "timestamp": "2026-09-16T18:07:59.775Z",
     "application": "DI Test",
-    "phase": "01-foundation",
+    "phase": "scale-and-availability",
+    "version": "0.6.0",
+    "redis": "connected",
     "database": {
       "status": "connected",
       "query": "SELECT 1 AS health_check",
@@ -146,7 +148,9 @@ Open [http://localhost:3000](http://localhost:3000) to view the minimal applicat
     "status": "error",
     "timestamp": "2026-09-16T18:08:00.000Z",
     "application": "DI Test",
-    "phase": "01-foundation",
+    "phase": "scale-and-availability",
+    "version": "0.6.0",
+    "redis": "connected",
     "database": {
       "status": "disconnected",
       "query": "SELECT 1 AS health_check",
@@ -157,6 +161,8 @@ Open [http://localhost:3000](http://localhost:3000) to view the minimal applicat
 
 ---
 
-## Scope Boundary
+## v0.6 scale and availability
 
-Per `AGENT.md` and Phase 01 specifications, no Phase 02+ features are implemented in this phase. Authentication, user registration, examination authoring, candidate management, and proctoring are strictly reserved for subsequent roadmap phases.
+See the [scaled deployment runbook](v0.6/operations.md) and [measured validation results](v0.6/validation.md).
+
+See the [concurrency runbook](v0.6/concurrency-operations.md) for isolated proctoring and webcam queue configuration, and the [concurrency validation report](v0.6/concurrency-validation.md) for the five-tier benchmark results.

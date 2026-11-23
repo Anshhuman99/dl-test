@@ -39,7 +39,7 @@ export async function recordSecurityEvent(
   details: Record<string, unknown> = {},
   ipAddress?: string | null,
   userAgent?: string | null
-): Promise<{ eventId: string; integrityScore: number; violationCount: number }> {
+): Promise<{ eventId: string; integrityScore: number; violationCount: number; isDisqualified: boolean }> {
   const pool = getDatabasePool();
 
   // 1. Verify attempt ownership & status
@@ -114,7 +114,7 @@ export async function recordSecurityEvent(
   const shouldDisqualify = totalViolations >= maxViolations && maxViolations > 0;
 
   // Update attempt integrity score
-  await pool.query(
+  const { rows: [updatedAttempt] } = await pool.query(
     `
     UPDATE exam_attempts
     SET 
@@ -127,6 +127,7 @@ export async function recordSecurityEvent(
       END,
       updated_at = NOW()
     WHERE id = $3
+    RETURNING is_disqualified
   `,
     [calculatedScore, shouldDisqualify, attemptId]
   );
@@ -135,6 +136,7 @@ export async function recordSecurityEvent(
     eventId,
     integrityScore: calculatedScore,
     violationCount: totalViolations,
+    isDisqualified: Boolean(updatedAttempt?.is_disqualified),
   };
 }
 
@@ -198,7 +200,7 @@ export async function getAttemptSecuritySummary(
     attemptId: attempt.id,
     studentId: attempt.student_id,
     studentName: attempt.student_name,
-    integrityScore: Number(attempt.integrity_score || 100),
+    integrityScore: Number(attempt.integrity_score ?? 100),
     isDisqualified: attempt.is_disqualified,
     disqualificationReason: attempt.disqualification_reason,
     totalEvents: events.length,
@@ -276,7 +278,7 @@ export async function getExamSecurityOverview(
     attemptId: row.attempt_id,
     studentName: row.student_name,
     studentEmail: row.student_email,
-    integrityScore: Number(row.integrity_score || 100),
+    integrityScore: Number(row.integrity_score ?? 100),
     violationCount: Number(row.violation_count || 0),
     isDisqualified: Boolean(row.is_disqualified),
   }));

@@ -119,6 +119,7 @@ export interface AttemptDetail {
   status: AttemptStatus;
   startedAt: string;
   expiresAt: string;
+  isDisqualified: boolean;
   submittedAt: string | null;
   remainingSeconds: number;
   questions: StudentCbtQuestion[];
@@ -281,6 +282,7 @@ export interface StudentAttemptReview {
 // Phase 07: Face Verification Types
 // -----------------------------------------------------------------------------
 export type FaceVerificationStatus = 'VERIFIED' | 'MATCH' | 'MISMATCH' | 'UNCERTAIN' | 'NO_FACE' | 'MULTIPLE_FACES' | 'FAILED';
+export type ReverificationPrompt = 'PERIODIC' | 'INVIGILATOR' | null;
 
 export interface StudentFaceProfile {
   id: string;

@@ -11,7 +11,7 @@ WORKDIR /app
 # Copy root workspace and package files
 COPY package.json package-lock.json ./
 COPY web/package.json ./web/
-RUN npm ci --workspace=web
+RUN npm ci --workspace=web && mkdir -p web/node_modules
 
 # Stage 2: Builder
 FROM node:20-alpine AS builder
@@ -22,7 +22,7 @@ COPY . .
 
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_ENV=production
-RUN npm --prefix web run build
+RUN mkdir -p web/public && npm --prefix web run build
 
 # Stage 3: Production Runner
 FROM node:20-alpine AS runner
@@ -38,9 +38,12 @@ RUN addgroup --system --gid 1001 nodejs && \
 
 # Copy built application and required production assets
 COPY --from=builder --chown=nextjs:nodejs /app/web/.next ./web/.next
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules ./node_modules
 COPY --from=builder --chown=nextjs:nodejs /app/web/node_modules ./web/node_modules
 COPY --from=builder --chown=nextjs:nodejs /app/web/package.json ./web/package.json
 COPY --from=builder --chown=nextjs:nodejs /app/web/server.js ./web/server.js
+COPY --from=builder --chown=nextjs:nodejs /app/web/proctor-socket.mjs ./web/proctor-socket.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/web/redis.mjs ./web/redis.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/web/public ./web/public
 COPY --from=builder --chown=nextjs:nodejs /app/package.json ./package.json
 

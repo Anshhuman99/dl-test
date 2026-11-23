@@ -15,7 +15,8 @@ import {
   publishExam,
   submitExamAttempt,
 } from '@/lib/cbt-service';
-import { verifyAttemptFace } from '@/lib/face-service';
+import { enrollStudentFace, verifyAttemptFace } from '@/lib/face-service';
+import { loadBiometricTestFaces } from './fixtures/biometric-test-faces';
 
 import { POST as loginHandler } from '@/app/api/auth/login/route';
 import { POST as studentStartAttemptHandler } from '@/app/api/student/exams/[examId]/start/route';
@@ -327,14 +328,7 @@ describe('DI Test v0.2 Phase 2: CBT Reliability Integration Tests', () => {
       // Reset to IN_PROGRESS for verification test
       await pool.query(`UPDATE exam_attempts SET status = 'IN_PROGRESS' WHERE id = $1`, [attemptId]);
 
-      // Enroll a valid baseline profile for student A
-      const validDummyPhoto = Buffer.from(range(256).concat(range(256))).toString('base64');
-      await pool.query(
-        `INSERT INTO student_face_profiles (institution_id, user_id, photo_data, status)
-         VALUES ($1, $2, $3, 'ACTIVE')
-         ON CONFLICT (user_id) DO UPDATE SET photo_data = EXCLUDED.photo_data`,
-        [INSTITUTION_A_ID, USER_STUDENT_A_ID, validDummyPhoto]
-      );
+      await enrollStudentFace(USER_STUDENT_A_ID, INSTITUTION_A_ID, loadBiometricTestFaces().candidateAPhoto);
 
       // Test a non-matching snapshot (concentrated in low byte bins 0 and 1, producing ~35% similarity)
       const mismatchBytes: number[] = [];
@@ -368,7 +362,3 @@ describe('DI Test v0.2 Phase 2: CBT Reliability Integration Tests', () => {
     });
   });
 });
-
-function range(n: number): number[] {
-  return Array.from({ length: n }, (_, i) => i);
-}

@@ -10,6 +10,7 @@ export default defineConfig(({ mode }) => {
     test: {
       environment: 'node',
       globals: true,
+      env: { BIOMETRIC_ENCRYPTION_KEY: env.BIOMETRIC_ENCRYPTION_KEY || 'f9'.repeat(32) },
       fileParallelism: false,
       maxWorkers: 1,
       globalSetup: ['./src/tests/global-setup.ts'],

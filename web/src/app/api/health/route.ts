@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getRedis } from '../../../../redis.mjs';
+import { version } from '../../../../package.json';
 import { checkDatabaseHealth, getDatabasePool, getPoolMetrics } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
@@ -45,12 +47,14 @@ export async function GET(req?: NextRequest) {
   const isPoolHealthy = poolMetrics.waitingCount === 0 || poolMetrics.waitingCount < 5;
   const isOverallHealthy = isDbHealthy && isPoolHealthy;
 
+  const redis = getRedis();
   const responsePayload = {
     status: isOverallHealthy ? 'ok' : 'error',
     timestamp,
     application: 'DI Test',
-    phase: '02-biometrics',
-    version: '0.5.2',
+    phase: 'scale-and-availability',
+    version,
+    redis: redis ? (redis.status === 'ready' ? 'connected' : 'unavailable') : 'disabled',
     database: {
       status: dbHealth.healthy ? 'connected' : 'disconnected',
       query: dbHealth.query,

@@ -8,7 +8,7 @@ import {
   SafeUser,
   Role,
 } from '@/lib/auth';
-import { getRateLimiter } from '@/lib/rate-limit';
+import { checkRateLimit, RateLimitUnavailable, resetRateLimit } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,8 +18,7 @@ export async function POST(request: Request) {
     const clientIp = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 
                      request.headers.get('x-real-ip') || 
                      '127.0.0.1';
-    const rateLimiter = getRateLimiter();
-    const rateLimitResult = rateLimiter.check(`login:${clientIp}`, 10, 60000);
+    const rateLimitResult = await checkRateLimit(`login:${clientIp}`, 10, 60000);
 
     if (!rateLimitResult.allowed) {
       const retryAfterSec = Math.ceil(rateLimitResult.resetMs / 1000);
@@ -95,7 +94,7 @@ export async function POST(request: Request) {
     }
 
     // Reset rate limiter on successful authentication
-    rateLimiter.reset(`login:${clientIp}`);
+    await resetRateLimit(`login:${clientIp}`);
 
     // Create secure server-side session
     const token = await createSession(userRow.id);
@@ -128,7 +127,8 @@ export async function POST(request: Request) {
 
     setSessionCookie(response, token);
     return response;
-  } catch {
+  } catch (error) {
+    if (error instanceof RateLimitUnavailable) return error.response();
     return NextResponse.json(
       { error: 'An unexpected authentication error occurred' },
       { status: 500 }

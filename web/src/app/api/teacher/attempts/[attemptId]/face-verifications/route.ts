@@ -15,10 +15,11 @@ export async function GET(
   try {
     const verifications = await listAttemptFaceVerifications(
       attemptId,
-      authCheck.auth.user.institutionId
+      authCheck.auth.user.institutionId,
+      authCheck.auth.user.id
     );
 
-    return NextResponse.json({ verifications });
+    return NextResponse.json({ verifications }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (err) {
     return handleApiError(err, 500);
   }

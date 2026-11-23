@@ -201,6 +201,10 @@ In compliance with CBT examination standards and institutional data privacy requ
    - `isReverificationDue(attemptId, institutionId, policy)` evaluates whether re-verification is due based on configurable intervals (default: 10 minutes) or triggered by prior suspicious signals (`MISMATCH` or `UNCERTAIN`).
 3. **Invigilator Explicit Re-Verification Request**:
    - `POST /api/teacher/attempts/[attemptId]/request-reverification` allows teachers to mandate a verification check when anomalous workstation activity is observed. Writes `REVERIFICATION_REQUESTED` audit event.
+4. **Exam Player**:
+   - The invigilator can request an identity check from the live proctor dashboard. The student player checks for prompts on entry and about every 30 seconds during an active attempt.
+   - The candidate opens the camera and captures a single snapshot. The camera closes on capture, cancellation, or departure. The exam timer, answer controls, and submission remain available.
+   - A recorded periodic verification clears the invigilator request. The policy can prompt again if the result is a mismatch or is uncertain. The face service returns the result for invigilator review.
 
 ### 8.2 Invigilator Manual Review Subsystem (Section 13)
 1. **Review Endpoint**:
@@ -249,7 +253,12 @@ In compliance with CBT examination standards and institutional data privacy requ
   - `v02-cbt-reliability.test.ts` (resilience & graceful non-lockout verified)
   - All v0.1–v0.4 regression test suites (22 test files, 196 tests passing)
 
-### 9.3 Production Build & Lint
+### 9.3 Exam Player Re-verification Check
+
+- The 28-file web suite passed all 267 tests after the exam-player integration. The added coverage includes prompt ownership, scheduling, clearing a request after capture, and handling expired attempts.
+- A Chromium smoke test exercised the invigilator request and the student prompt. The student saved an answer while the prompt was visible, captured a frame using a simulated camera, and submitted the exam after the identity check could not confirm a match.
+
+### 9.4 Production Build & Lint
 - Next.js Production Build (`npm run build`): **Compiled successfully, zero errors**.
 - ESLint (`npm run lint`): **0 errors, 0 warnings**.
 - Docker Packaging: **`Dockerfile` updated to copy all Python modules (`COPY *.py .`) preventing deployment crashes**.

@@ -1,0 +1,12 @@
+.git
+**/node_modules
+**/.next
+**/.env
+**/.env.*
+**/*.tsbuildinfo
+**/*.log
+**/.DS_Store
+**/__pycache__
+face-service/.venv
+face-service/models
+database/backups

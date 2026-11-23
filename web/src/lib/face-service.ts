@@ -5,9 +5,12 @@ import type {
   StudentFaceProfile,
   FaceVerificationRecord,
   FaceVerificationStatus,
+  ReverificationPrompt,
 } from './exam-types';
+import { isProctoringFeatureEnabled } from './proctoring-config';
 import { createProctoringEvent } from './proctoring-service';
 import type { ProctoringSeverity } from './proctoring-types';
+import { auditPrivacy, biometricsServiceUrl, decodeTemplate, encodeTemplate } from './biometric-privacy';
 
 // =============================================================================
 // Provider Interfaces (DI Test v0.5.2)
@@ -638,10 +641,12 @@ export async function enrollStudentFace(
   let templatePayload: BiometricTemplate;
 
   // Authoritative InsightFace buffalo_l Face Microservice (Finding 6: No silent HOG/LBP fallback)
-  const faceServiceUrl = process.env.FACE_SERVICE_URL || 'http://localhost:8000';
+  const faceServiceUrl = biometricsServiceUrl();
   try {
     const resp = await fetch(`${faceServiceUrl}/enroll`, {
+      signal: AbortSignal.timeout(10_000),
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${process.env.FACE_SERVICE_SECRET || DEFAULT_FACE_SECRET}`,
@@ -683,20 +688,25 @@ export async function enrollStudentFace(
   const pool = getDatabasePool();
   const res = await pool.query(
     `
-    INSERT INTO student_face_profiles (institution_id, user_id, photo_data, face_features, status, enrolled_at, updated_at)
-    VALUES ($1, $2, $3, $4, 'ACTIVE', NOW(), NOW())
-    ON CONFLICT (user_id) DO UPDATE SET
-      institution_id = EXCLUDED.institution_id,
-      photo_data = EXCLUDED.photo_data,
-      face_features = EXCLUDED.face_features,
-      status = 'ACTIVE',
-      updated_at = NOW()
-    RETURNING id, user_id, status, enrolled_at, updated_at;
+    WITH enrolled AS (
+      INSERT INTO student_face_profiles (institution_id, user_id, photo_data, face_features, status, enrolled_at, updated_at)
+      VALUES ($1, $2, '', $3, 'ACTIVE', NOW(), NOW())
+      ON CONFLICT (user_id) DO UPDATE SET
+        photo_data = '', face_features = EXCLUDED.face_features, status = 'ACTIVE',
+        enrolled_at = NOW(), updated_at = NOW()
+        WHERE student_face_profiles.institution_id = $1 AND NOT student_face_profiles.retention_hold
+      RETURNING id, user_id, status, enrolled_at, updated_at
+    ), audit AS (
+      INSERT INTO proctoring_privacy_audit (institution_id, actor_id, action, subject_id)
+      SELECT $1, $2, 'TEMPLATE_ENROLLED', user_id FROM enrolled
+    )
+    SELECT * FROM enrolled
   `,
-    [institutionId, userId, photoData, JSON.stringify(templatePayload)]
+    [institutionId, userId, JSON.stringify(encodeTemplate(templatePayload, institutionId, userId))]
   );
 
   const row = res.rows[0];
+  if (!row) throw new ServiceError('The face enrollment is protected by a retention hold.', 409);
   return {
     id: row.id,
     userId: row.user_id,
@@ -794,17 +804,22 @@ export async function verifyAttemptFace(
 
   // 1. Verify attempt ownership & status (Attempt Isolation & Tenant Isolation)
   const attemptRes = await pool.query(
-    `SELECT id, exam_id, status FROM exam_attempts WHERE id = $1 AND institution_id = $2 AND student_id = $3`,
+    `SELECT id, exam_id, status, expires_at > NOW() AS unexpired
+      FROM exam_attempts WHERE id = $1 AND institution_id = $2 AND student_id = $3`,
     [attemptId, institutionId, userId]
   );
 
   if (attemptRes.rows.length === 0) {
     throw new ServiceError('Attempt not found.', 404);
   }
+  if (verificationType === 'PERIODIC' &&
+      (attemptRes.rows[0].status !== 'IN_PROGRESS' || !attemptRes.rows[0].unexpired)) {
+    throw new ServiceError('This exam attempt is no longer active.', 409);
+  }
 
   // 2. Fetch baseline profile and stored biometric template
   const profileRes = await pool.query(
-    `SELECT photo_data, face_features, status FROM student_face_profiles WHERE user_id = $1 AND institution_id = $2`,
+    `SELECT id, face_features, status FROM student_face_profiles WHERE user_id = $1 AND institution_id = $2`,
     [userId, institutionId]
   );
 
@@ -813,13 +828,21 @@ export async function verifyAttemptFace(
   }
 
   const profileRow = profileRes.rows[0];
-  const storedTemplate = profileRow.face_features as BiometricTemplate | null;
-  const refPhoto = profileRow.photo_data;
+  const storedTemplate = decodeTemplate(profileRow.face_features, institutionId, userId) as BiometricTemplate | null;
 
   // Hermes Finding 5: Biometric template integrity check on live verification path. Fail closed if signature invalid or missing.
   if (!storedTemplate || !storedTemplate.signature || !verifyTemplateIntegrity(storedTemplate, userId, institutionId)) {
     throw new ServiceError('Biometric template integrity violation: template signature missing or verification failed.', 403);
   }
+  if (!profileRow.face_features?.protectedTemplate) {
+    await pool.query(
+      `UPDATE student_face_profiles SET photo_data = '', face_features = $3
+        WHERE id = $1 AND institution_id = $2 AND face_features = $4::jsonb`,
+      [profileRow.id, institutionId, JSON.stringify(encodeTemplate(storedTemplate, institutionId, userId)),
+        JSON.stringify(profileRow.face_features)],
+    );
+  }
+  await auditPrivacy(institutionId, userId, 'TEMPLATE_USED', userId, {}, pool);
 
   // 3. 1:1 Biometric Comparison via Authoritative Face Microservice (Finding 6: No silent HOG/LBP fallback)
   let result: {
@@ -832,17 +855,18 @@ export async function verifyAttemptFace(
   };
   let providerName = 'buffalo_l';
 
-  const faceServiceUrl = process.env.FACE_SERVICE_URL || 'http://localhost:8000';
+  const faceServiceUrl = biometricsServiceUrl();
   try {
     const resp = await fetch(`${faceServiceUrl}/verify`, {
+      signal: AbortSignal.timeout(10_000),
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${process.env.FACE_SERVICE_SECRET || DEFAULT_FACE_SECRET}`,
       },
       body: JSON.stringify({
         template: storedTemplate,
-        reference_image: storedTemplate ? undefined : refPhoto,
         candidate_image: snapshotData,
         context: {
           ...context,
@@ -852,6 +876,7 @@ export async function verifyAttemptFace(
       }),
     });
 
+    if (resp.status >= 500) throw new Error('Face service unavailable');
     if (!resp.ok) {
       const errData = await resp.json().catch(() => ({}));
       throw new ServiceError(errData.error || 'Biometric verification failed in face service', resp.status);
@@ -895,7 +920,12 @@ export async function verifyAttemptFace(
     INSERT INTO face_verifications (
       institution_id, attempt_id, user_id, verification_type,
       confidence_score, is_verified, status, verified_at, metadata, snapshot_data
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8, NULL)
+    )
+    SELECT a.institution_id, a.id, a.student_id, $4, $5, $6, $7, NOW(), $8, NULL
+      FROM exam_attempts a
+     WHERE a.institution_id = $1 AND a.id = $2 AND a.student_id = $3
+       AND ($4::varchar <> 'PERIODIC' OR (a.status = 'IN_PROGRESS' AND a.expires_at > NOW()))
+       FOR SHARE OF a
     RETURNING id, attempt_id, user_id, verification_type, confidence_score, is_verified, status, verified_at, metadata;
   `,
     [
@@ -916,6 +946,7 @@ export async function verifyAttemptFace(
   );
 
   const row = insertRes.rows[0];
+  if (!row) throw new ServiceError('This exam attempt is no longer active.', 409);
 
   // 5. Section 12: ProctoringEvent Integration (Server-Authoritative Trusted Identity Events)
   try {
@@ -1029,7 +1060,8 @@ export async function verifyAttemptFace(
  */
 export async function listAttemptFaceVerifications(
   attemptId: string,
-  institutionId: string
+  institutionId: string,
+  actorId?: string
 ): Promise<FaceVerificationRecord[]> {
   const pool = getDatabasePool();
 
@@ -1045,7 +1077,7 @@ export async function listAttemptFaceVerifications(
 
   const res = await pool.query(
     `
-    SELECT id, attempt_id, user_id, verification_type, confidence_score, is_verified, status, verified_at, metadata
+    SELECT id, attempt_id, user_id, verification_type, confidence_score, is_verified, status, verified_at
     FROM face_verifications
     WHERE attempt_id = $1 AND institution_id = $2
     ORDER BY verified_at DESC
@@ -1053,6 +1085,7 @@ export async function listAttemptFaceVerifications(
     [attemptId, institutionId]
   );
 
+  if (actorId) await auditPrivacy(institutionId, actorId, 'VERIFICATION_HISTORY_VIEWED', attemptId, {}, pool);
   return res.rows.map((row) => ({
     id: row.id,
     attemptId: row.attempt_id,
@@ -1249,6 +1282,46 @@ export async function isReverificationDue(
 }
 
 /**
+ * Returns the current prompt for an enrolled candidate's active attempt.
+ */
+export async function getAttemptReverificationPrompt(
+  attemptId: string,
+  institutionId: string,
+  studentId: string
+): Promise<ReverificationPrompt> {
+  const pool = getDatabasePool();
+  const { rows: [attempt] } = await pool.query(
+    `SELECT a.status = 'IN_PROGRESS' AND a.expires_at > NOW() AS active,
+            p.status = 'ACTIVE' AS enrolled
+       FROM exam_attempts a
+       LEFT JOIN student_face_profiles p
+         ON p.user_id = a.student_id AND p.institution_id = a.institution_id
+      WHERE a.id = $1 AND a.institution_id = $2 AND a.student_id = $3`,
+    [attemptId, institutionId, studentId]
+  );
+  if (!attempt) throw new ServiceError('Attempt not found.', 404);
+  if (!attempt.active || !attempt.enrolled || !isProctoringFeatureEnabled()) return null;
+
+  const { rows } = await pool.query(
+    `SELECT 1 FROM exam_audit_events request
+      WHERE request.attempt_id = $1 AND request.institution_id = $2
+        AND request.event_type = 'REVERIFICATION_REQUESTED'
+        AND NOT EXISTS (
+          SELECT 1 FROM face_verifications check_result
+           WHERE check_result.attempt_id = request.attempt_id
+             AND check_result.institution_id = request.institution_id
+             AND check_result.user_id = $3
+             AND check_result.verification_type = 'PERIODIC'
+             AND check_result.verified_at >= request.created_at
+        )
+      LIMIT 1`,
+    [attemptId, institutionId, studentId]
+  );
+  if (rows.length > 0) return 'INVIGILATOR';
+  return (await isReverificationDue(attemptId, institutionId)).due ? 'PERIODIC' : null;
+}
+
+/**
  * Section 8: Invigilator or System Explicit Request for Re-verification
  * Records audit event and signals required candidate verification.
  */
@@ -1261,13 +1334,22 @@ export async function requestAttemptReverification(
   const pool = getDatabasePool();
 
   const attemptRes = await pool.query(
-    `SELECT id, exam_id, status FROM exam_attempts WHERE id = $1 AND institution_id = $2`,
+    `SELECT a.exam_id, a.status = 'IN_PROGRESS' AND a.expires_at > NOW() AS active,
+            p.status = 'ACTIVE' AS enrolled
+       FROM exam_attempts a
+       LEFT JOIN student_face_profiles p
+         ON p.user_id = a.student_id AND p.institution_id = a.institution_id
+      WHERE a.id = $1 AND a.institution_id = $2`,
     [attemptId, institutionId]
   );
 
   if (attemptRes.rows.length === 0) {
     throw new ServiceError('Attempt not found.', 404);
   }
+  const attempt = attemptRes.rows[0];
+  if (!attempt.active) throw new ServiceError('This exam attempt is no longer active.', 409);
+  if (!isProctoringFeatureEnabled()) throw new ServiceError('Proctoring is disabled.', 409);
+  if (!attempt.enrolled) throw new ServiceError('This candidate has no active face enrollment.', 409);
 
   const requestedAt = new Date().toISOString();
 
@@ -1279,7 +1361,7 @@ export async function requestAttemptReverification(
   `,
     [
       institutionId,
-      attemptRes.rows[0].exam_id,
+      attempt.exam_id,
       attemptId,
       requestedBy,
       JSON.stringify({ reason, requestedAt }),

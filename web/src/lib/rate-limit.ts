@@ -1,7 +1,10 @@
 /**
- * DI Test — Sliding-Window In-Memory Rate Limiter (v0.5.2)
+ * DI Test — Sliding-window rate limiter
  * Protects authentication, exam operations, and public endpoints from abuse and brute-force attacks.
  */
+
+import { randomUUID } from 'node:crypto';
+import { getRedis, redisKey } from '../../redis.mjs';
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -106,4 +109,49 @@ export function getRateLimiter(): RateLimiter {
     globalThis.__diTestRateLimiter = new RateLimiter();
   }
   return globalThis.__diTestRateLimiter;
+}
+
+const slidingWindow = `
+local clock = redis.call('TIME')
+local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+local limit = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+local count = redis.call('ZCARD', KEYS[1])
+if count >= limit then
+  local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  return {0, 0, oldest[2] + window - now}
+end
+redis.call('ZADD', KEYS[1], now, ARGV[3])
+redis.call('PEXPIRE', KEYS[1], window)
+return {1, limit - count - 1, window}
+`;
+
+export async function checkRateLimit(key: string, limit: number, windowMs: number): Promise<RateLimitResult> {
+  const redis = getRedis();
+  if (!redis) return getRateLimiter().check(key, limit, windowMs);
+  try {
+    const [allowed, remaining, resetMs] = await redis.eval(
+      slidingWindow, 1, redisKey(`limit:${key}`), limit, windowMs, randomUUID(),
+    ) as [number, number, number];
+    return { allowed: allowed === 1, limit, remaining, resetMs };
+  } catch {
+    throw new RateLimitUnavailable();
+  }
+}
+
+export async function resetRateLimit(key: string) {
+  const redis = getRedis();
+  if (!redis) return getRateLimiter().reset(key);
+  await redis.del(redisKey(`limit:${key}`)).catch(() => {});
+}
+
+export class RateLimitUnavailable extends Error {
+  constructor() {
+    super('This request is temporarily unavailable. Please try again.');
+  }
+
+  response() {
+    return Response.json({ error: this.message }, { status: 503, headers: { 'Retry-After': '2' } });
+  }
 }

@@ -21,7 +21,7 @@ describe('API Route Integration Test: /api/health', () => {
     const data = await response.json();
     expect(data.status).toBe('ok');
     expect(data.application).toBe('DI Test');
-    expect(['01-foundation', '02-biometrics']).toContain(data.phase);
+    expect(data.phase).toBe('scale-and-availability');
     expect(data.database).toEqual({
       status: 'connected',
       query: 'SELECT 1 AS health_check',
@@ -44,7 +44,7 @@ describe('API Route Integration Test: /api/health', () => {
     const data = await response.json();
     expect(data.status).toBe('error');
     expect(data.application).toBe('DI Test');
-    expect(['01-foundation', '02-biometrics']).toContain(data.phase);
+    expect(data.phase).toBe('scale-and-availability');
     expect(data.database.status).toBe('disconnected');
     expect(data.database.error).toBe('Database connection refused: server is unreachable.');
   });
