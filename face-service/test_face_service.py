@@ -209,6 +209,9 @@ class TestFaceVerificationService(unittest.TestCase):
         template = res["template"]
         dim = _provider.embedder.dimension
         self.assertEqual(len(template["embedding"]), dim)
+        face = _provider.detector.detect(raw_bytes)[0]
+        serialized_crop = _provider.aligner.align(raw_bytes, face)
+        self.assertEqual(template["embedding"], _provider.embedder.embed(serialized_crop))
         self.assertTrue(template["signature"])
         self.assertEqual(template["model_name"], _provider.embedder.model_name)
         self.assertTrue(res["quality"]["usable"])

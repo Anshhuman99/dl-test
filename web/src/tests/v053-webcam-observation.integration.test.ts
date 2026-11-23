@@ -253,6 +253,7 @@ describe('v0.5.3 webcam observations', () => {
     const db = getDatabasePool();
     const attempt = await startOrResumeAttempt(examId, INSTITUTION_A_ID, USER_STUDENT_A_ID);
     const props = { params: Promise.resolve({ attemptId: attempt.id }) };
+    await resetRateLimit(`webcam:${USER_STUDENT_A2_ID}`);
     const { rows: [oldPolicy] } = await db.query(
       'SELECT evidence_mode FROM proctoring_privacy_policies WHERE institution_id = $1', [INSTITUTION_A_ID],
     );
@@ -264,11 +265,28 @@ describe('v0.5.3 webcam observations', () => {
       const first = await observe(request(frame), props);
       expect(first.status).toBe(202);
       const { jobId } = await first.json();
-      await db.query("UPDATE webcam_jobs SET received_at = NOW() - interval '5 seconds' WHERE id = $1", [jobId]);
-      expect(await processWebcamJob()).toBe(true);
+      await db.query("UPDATE webcam_jobs SET received_at = NOW() - interval '5 seconds', available_at = NOW() + interval '5 seconds' WHERE id = $1", [jobId]);
       const second = await observe(request(frame), props);
       expect(second.status).toBe(202);
       const { jobId: snapshotJob } = await second.json();
+      expect((await observe(request(frame), props)).status).toBe(503);
+
+      // A delayed head frame keeps its successor in order while other
+      // candidates can still use the workers.
+      const otherAttempt = await startOrResumeAttempt(examId, INSTITUTION_A_ID, USER_STUDENT_A2_ID);
+      const otherProps = { params: Promise.resolve({ attemptId: otherAttempt.id }) };
+      const other = await observe(request(frame, otherToken), otherProps);
+      expect(other.status).toBe(202);
+      const { jobId: otherJob } = await other.json();
+      try {
+        expect(await processWebcamJob()).toBe(true);
+        expect((await db.query('SELECT status FROM webcam_jobs WHERE id = $1', [otherJob])).rows[0].status).toBe('done');
+        expect(await processWebcamJob()).toBe(false);
+      } finally {
+        await db.query('DELETE FROM webcam_jobs WHERE id = $1', [otherJob]);
+      }
+      await db.query("UPDATE webcam_jobs SET available_at = NOW() WHERE id = $1", [jobId]);
+      expect(await processWebcamJob()).toBe(true);
       await db.query("UPDATE webcam_jobs SET received_at = NOW() - interval '500 milliseconds' WHERE id = $1", [snapshotJob]);
       expect((await observe(request(unavailable), props)).status).toBe(200);
       await submitExamAttempt(attempt.id, INSTITUTION_A_ID, USER_STUDENT_A_ID);

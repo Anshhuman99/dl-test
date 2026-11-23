@@ -513,8 +513,9 @@ CREATE TABLE IF NOT EXISTS webcam_jobs (
   FOREIGN KEY (attempt_id, institution_id) REFERENCES exam_attempts(id, institution_id) ON DELETE CASCADE
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_webcam_jobs_pending_attempt
-  ON webcam_jobs(attempt_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_webcam_jobs_pending_order
+  ON webcam_jobs(attempt_id, received_at, id) WHERE status = 'pending';
+DROP INDEX IF EXISTS idx_webcam_jobs_pending_attempt;
 CREATE INDEX IF NOT EXISTS idx_webcam_jobs_available
   ON webcam_jobs(available_at, received_at) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_webcam_jobs_payload

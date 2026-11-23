@@ -25,7 +25,7 @@ export async function enqueueWebcamFrame(
   if (attempt.mode === 'clip') return recordWebcamSample(attemptId, institutionId, studentId, { kind: 'frame', image });
 
   const payload = sealBiometric(Buffer.from(image.split(',')[1], 'base64'), institutionId, attemptId, 'webcam:' + sampleId);
-  const capacity = Math.min(1000, Math.max(1, Number(process.env.WEBCAM_QUEUE_CAPACITY) || 256));
+  const capacity = Math.min(1000, Math.max(1, Number(process.env.WEBCAM_QUEUE_CAPACITY) || 512));
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -44,6 +44,8 @@ export async function enqueueWebcamFrame(
        SELECT a.id, a.institution_id, a.student_id, $4, $5, $6 FROM exam_attempts a
        WHERE a.id = $1 AND a.institution_id = $2 AND a.student_id = $3
          AND a.status = 'IN_PROGRESS' AND NOT a.is_disqualified AND a.expires_at > clock_timestamp()
+         AND (SELECT count(*) FROM webcam_jobs
+              WHERE attempt_id = $1 AND status = 'pending') < 2
          AND (SELECT count(*) FROM webcam_jobs WHERE status = 'pending') < $7
          AND (SELECT count(*) FROM webcam_jobs WHERE payload IS NOT NULL) < $7 * 5
        ON CONFLICT DO NOTHING RETURNING id`,
@@ -81,8 +83,15 @@ export async function processWebcamJob() {
   const db = getDatabasePool();
   const { rows: [job] } = await db.query(
     `WITH next_job AS (
-       SELECT id FROM webcam_jobs WHERE status = 'pending' AND available_at <= statement_timestamp()
-       ORDER BY available_at, received_at LIMIT 1 FOR UPDATE SKIP LOCKED
+       SELECT queued.id FROM webcam_jobs queued
+       WHERE queued.status = 'pending' AND queued.available_at <= statement_timestamp()
+         AND NOT EXISTS (
+           SELECT 1 FROM webcam_jobs older
+           WHERE older.attempt_id = queued.attempt_id AND older.status = 'pending'
+             AND (older.received_at, older.id) < (queued.received_at, queued.id)
+         )
+       ORDER BY queued.available_at, queued.received_at, queued.id
+       LIMIT 1 FOR UPDATE OF queued SKIP LOCKED
      )
      UPDATE webcam_jobs j SET lease = gen_random_uuid(), tries = tries + 1,
        available_at = clock_timestamp() + interval '15 seconds',

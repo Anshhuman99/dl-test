@@ -18,11 +18,13 @@ import json
 import base64
 import ssl
 import socket
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore, Condition
-from time import process_time
+from time import monotonic, process_time
 
 import cv2
+import numpy as np
 
 cv2.setNumThreads(1)
 from PIL import Image
@@ -33,7 +35,7 @@ from interfaces import BiometricTemplate
 from provider import ModularFaceRecognitionProvider
 from calibrator import ThresholdCalibrator
 from security import verify_service_token, mask_biometric_log_data, log_safe
-from observation import load_landmark_model, observe_frame
+from observation import WEBCAM_DETECTOR_SIZE, load_landmark_model, observe_frame
 
 # Initialize global provider instance
 active_provider_name = os.environ.get("FACE_PROVIDER", "buffalo_l")
@@ -304,38 +306,48 @@ class InferenceCapacity:
         self.workers = workers
         self.active = 0
         self.routine = 0
-        self.waiting_identity = 0
-        self.waiting_routine = 0
+        self.waiting_identity = deque()
+        self.waiting_routine = deque()
+        self.identity_burst = 0
         self.rejected = 0
+        self.wait_seconds = {True: 0.0, False: 0.0}
+        self.admitted = {True: 0, False: 0}
         self.changed = Condition()
 
     def acquire(self, priority):
+        waiting = self.waiting_identity if priority else self.waiting_routine
+        ticket = object()
+        started = monotonic()
         with self.changed:
-            if priority and self.waiting_identity < 12:
-                self.waiting_identity += 1
-                try:
-                    ready = self.changed.wait_for(lambda: self.active < self.workers, timeout=2)
-                finally:
-                    self.waiting_identity -= 1
-            elif not priority and self.waiting_routine < self.workers:
-                self.waiting_routine += 1
-                try:
-                    ready = self.changed.wait_for(
-                        lambda: self.active < self.workers and
-                        self.routine < max(1, self.workers - 1) and not self.waiting_identity,
-                        timeout=1.5,
-                    )
-                finally:
-                    self.waiting_routine -= 1
-            else:
-                ready = False
-            if not ready:
+            if len(waiting) >= (12 if priority else self.workers):
                 self.rejected += 1
                 return False
-            self.active += 1
-            if not priority:
-                self.routine += 1
-            return True
+            waiting.append(ticket)
+
+            def can_start():
+                if waiting[0] is not ticket or self.active >= self.workers:
+                    return False
+                routine_can_start = self.routine < max(1, self.workers - 1)
+                if priority:
+                    return not (self.waiting_routine and routine_can_start and self.identity_burst >= 3)
+                return routine_can_start and (not self.waiting_identity or self.identity_burst >= 3)
+
+            try:
+                if not self.changed.wait_for(can_start, timeout=2 if priority else 1.5):
+                    self.rejected += 1
+                    return False
+                self.active += 1
+                self.wait_seconds[priority] += monotonic() - started
+                self.admitted[priority] += 1
+                if priority:
+                    self.identity_burst = self.identity_burst + 1 if self.waiting_routine else 0
+                else:
+                    self.routine += 1
+                    self.identity_burst = 0
+                return True
+            finally:
+                waiting.remove(ticket)
+                self.changed.notify_all()
 
     def release(self, priority):
         with self.changed:
@@ -347,8 +359,10 @@ class InferenceCapacity:
     def metrics(self):
         with self.changed:
             return {"workers": self.workers, "active": self.active, "routine": self.routine,
-                    "waiting_identity": self.waiting_identity, "waiting_routine": self.waiting_routine,
-                    "rejected": self.rejected}
+                    "waiting_identity": len(self.waiting_identity), "waiting_routine": len(self.waiting_routine),
+                    "rejected": self.rejected,
+                    "identity_admitted": self.admitted[True], "routine_admitted": self.admitted[False],
+                    "identity_wait_seconds": self.wait_seconds[True], "routine_wait_seconds": self.wait_seconds[False]}
 
 
 class FaceHTTPServer(HTTPServer):
@@ -400,6 +414,10 @@ def run_server(port: int = 8000):
         context.load_cert_chain(cert, key)
     model_dir = getattr(_provider, "models_dir", None)
     if model_dir:
+        # Build both SCRFD resolution sessions before concurrent requests arrive.
+        blank = np.zeros((32, 32, 3), dtype=np.uint8)
+        for size in sorted({640, WEBCAM_DETECTOR_SIZE}):
+            _provider.detector.detect_image(blank, (size, size), assess_quality=False)
         load_landmark_model(os.path.join(model_dir, "1k3d68.onnx"))
     workers = max(1, min(8, int(os.environ.get("FACE_SERVICE_WORKERS", "4"))))
     httpd = FaceHTTPServer((os.environ.get("FACE_SERVICE_BIND_HOST", "0.0.0.0"), port), context, workers)

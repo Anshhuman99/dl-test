@@ -123,20 +123,27 @@ export function WebcamObservation({ attemptId, intervalMs, streamRef, initialEvi
 
     // A stable phase spreads each window, including after a reload or camera restart.
     const phase = [...attemptId].reduce((hash, char) => (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0, 0) % intervalMs;
+    let lastSampleStarted = -Infinity;
     function schedule() {
-      const elapsed = (Date.now() - phase) % intervalMs;
-      timer = setTimeout(sample, intervalMs - elapsed);
+      const now = Date.now();
+      const elapsed = ((now - phase) % intervalMs + intervalMs) % intervalMs;
+      const nextDelay = intervalMs - elapsed;
+      const tooSoon = now + nextDelay - lastSampleStarted < intervalMs / 2;
+      timer = setTimeout(sample, nextDelay + (tooSoon ? intervalMs : 0));
     }
 
     async function sample() {
+      lastSampleStarted = Date.now();
       try {
         const video = videoRef.current;
         let body: { kind: string; image?: string } = { kind: 'camera-unavailable' };
         if (camera === 'active' && streamRef.current?.active && video && context &&
             video.videoWidth && video.videoHeight && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
           const scale = Math.min(1, (evidenceModeRef.current === 'metadata' ? 320 : 480) / Math.max(video.videoWidth, video.videoHeight));
-          canvas.width = Math.round(video.videoWidth * scale);
-          canvas.height = Math.round(video.videoHeight * scale);
+          const width = Math.round(video.videoWidth * scale);
+          const height = Math.round(video.videoHeight * scale);
+          if (canvas.width !== width) canvas.width = width;
+          if (canvas.height !== height) canvas.height = height;
           context.drawImage(video, 0, 0, canvas.width, canvas.height);
           body = { kind: 'frame', image: canvas.toDataURL('image/jpeg', 0.7) };
         }

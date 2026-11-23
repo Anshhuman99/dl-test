@@ -59,13 +59,14 @@ class DefaultLivenessDetector(LivenessDetector):
                 reasons=["Unable to decode frame for liveness analysis"],
             )
 
-        gray = np.dot(rgb[..., :3], [0.2989, 0.5870, 0.1140]).astype(np.float32)
+        return self.check_image_liveness(rgb, face)
 
-        # Crop to face region
+    def check_image_liveness(self, rgb: np.ndarray, face: DetectedFace) -> LivenessDecision:
+        # Apply the same luminance transform only to the region PAD analyzes.
         bx = max(0, face.bbox.x)
         by = max(0, face.bbox.y)
-        bw = min(face.bbox.width, gray.shape[1] - bx)
-        bh = min(face.bbox.height, gray.shape[0] - by)
+        bw = min(face.bbox.width, rgb.shape[1] - bx)
+        bh = min(face.bbox.height, rgb.shape[0] - by)
 
         if bw < 20 or bh < 20:
             return LivenessDecision(
@@ -77,7 +78,8 @@ class DefaultLivenessDetector(LivenessDetector):
                 reasons=["Face crop too small for frequency analysis"],
             )
 
-        face_gray = gray[by:by + bh, bx:bx + bw]
+        face_rgb = rgb[by:by + bh, bx:bx + bw]
+        face_gray = np.dot(face_rgb[..., :3], [0.2989, 0.5870, 0.1140]).astype(np.float32)
 
         # 2D Fast Fourier Transform to analyze frequency domain
         fft2 = np.fft.fft2(face_gray)
@@ -117,7 +119,6 @@ class DefaultLivenessDetector(LivenessDetector):
         grad_std = float(np.std(gradient_mag))
 
         # Chromatic dynamic range
-        face_rgb = rgb[by:by + bh, bx:bx + bw]
         color_std = float(np.std(face_rgb, axis=(0, 1)).mean())
 
         # Scanline / raster anisotropy ratio (indicator of display scanlines or interlaced video)

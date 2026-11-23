@@ -22,7 +22,8 @@ def load_landmark_model(model_path):
     model = load_inference_model(model_path, ["CPUExecutionProvider"])
     if model is None or model.taskname != "landmark_3d_68":
         return None
-    model.prepare(ctx_id=-1)
+    # The CPU provider was set at construction. Preparing it again recreates the session.
+    model.prepare(ctx_id=0)
     return model
 
 

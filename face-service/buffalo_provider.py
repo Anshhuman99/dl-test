@@ -170,8 +170,17 @@ class BuffaloLFaceAligner(FaceAligner):
         self.image_size = image_size
 
     def align(self, image_bytes: bytes, face: DetectedFace) -> AlignedFace:
-        rgb = decode_image_bytes(image_bytes)
+        aligned_crop = self.align_image(decode_image_bytes(image_bytes), face)
+        out_buf = io.BytesIO()
+        Image.fromarray(aligned_crop).save(out_buf, format="PNG")
+        return AlignedFace(
+            image_bytes=out_buf.getvalue(),
+            width=self.image_size,
+            height=self.image_size,
+            landmarks=face.landmarks,
+        )
 
+    def align_image(self, rgb: np.ndarray, face: DetectedFace) -> np.ndarray:
         if face.landmarks:
             lm = face.landmarks
             kps = np.array([
@@ -182,7 +191,7 @@ class BuffaloLFaceAligner(FaceAligner):
                 lm.mouth_right,
             ], dtype=np.float32)
 
-            aligned_crop = face_align.norm_crop(rgb, landmark=kps, image_size=self.image_size)
+            return face_align.norm_crop(rgb, landmark=kps, image_size=self.image_size)
         else:
             # Fallback to bounding box crop if landmarks unavailable
             bx = max(0, face.bbox.x)
@@ -190,17 +199,7 @@ class BuffaloLFaceAligner(FaceAligner):
             bw = min(face.bbox.width, rgb.shape[1] - bx)
             bh = min(face.bbox.height, rgb.shape[0] - by)
             crop = rgb[by:by + bh, bx:bx + bw]
-            aligned_crop = cv2.resize(crop, (self.image_size, self.image_size), interpolation=cv2.INTER_CUBIC)
-
-        out_buf = io.BytesIO()
-        Image.fromarray(aligned_crop).save(out_buf, format="PNG")
-
-        return AlignedFace(
-            image_bytes=out_buf.getvalue(),
-            width=self.image_size,
-            height=self.image_size,
-            landmarks=face.landmarks,
-        )
+            return cv2.resize(crop, (self.image_size, self.image_size), interpolation=cv2.INTER_CUBIC)
 
 
 class BuffaloLFaceEmbedder(FaceEmbedder):
@@ -257,11 +256,12 @@ class BuffaloLFaceEmbedder(FaceEmbedder):
         Passes canonical 112x112 face through ArcFace ResNet50 to produce
         a 512-dimensional L2-normalized biometric vector.
         """
-        img = Image.open(io.BytesIO(aligned_face.image_bytes)).convert("RGB")
-        arr = np.array(img, dtype=np.uint8)
+        with Image.open(io.BytesIO(aligned_face.image_bytes)) as img:
+            return self.embed_image(np.asarray(img.convert("RGB")))
 
-        # Get feature from ArcFaceONNX
-        feat = self.recognizer.get_feat(arr)  # Shape (1, 512)
+    def embed_image(self, rgb: np.ndarray) -> List[float]:
+        # Preserve the existing channel order and ArcFace normalization.
+        feat = self.recognizer.get_feat(rgb)  # Shape (1, 512)
         vec = feat[0].astype(np.float32)
 
         # Ensure unit L2 normalization: ||v|| = 1.0
@@ -392,13 +392,20 @@ class BuffaloLFaceRecognitionProvider(FaceRecognitionProvider):
             "quality": primary_face.quality.to_dict() if primary_face else {},
         }
 
+    def _decode_and_detect(self, image_bytes: bytes):
+        try:
+            rgb = decode_image_bytes(image_bytes)
+        except Exception:
+            return None, []
+        return rgb, self.detector.detect_image(rgb)
+
     def enroll_face(
         self,
         image_bytes: bytes,
         user_id: str = "",
         institution_id: str = "",
     ) -> Dict[str, Any]:
-        faces = self.detector.detect(image_bytes)
+        rgb, faces = self._decode_and_detect(image_bytes)
 
         if len(faces) == 0:
             return {
@@ -427,11 +434,7 @@ class BuffaloLFaceRecognitionProvider(FaceRecognitionProvider):
                 "quality": face.quality.to_dict(),
             }
 
-        # Canonical 5-point alignment
-        aligned = self.aligner.align(image_bytes, face)
-
-        # 512-dimensional ArcFace embedding
-        embedding = self.embedder.embed(aligned)
+        embedding = self.embedder.embed_image(self.aligner.align_image(rgb, face))
         template_id = str(uuid.uuid4())
         created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -501,7 +504,7 @@ class BuffaloLFaceRecognitionProvider(FaceRecognitionProvider):
                 "review_required": True,
             }
 
-        faces = self.detector.detect(candidate_image_bytes)
+        rgb, faces = self._decode_and_detect(candidate_image_bytes)
 
         if len(faces) == 0:
             return {
@@ -534,17 +537,13 @@ class BuffaloLFaceRecognitionProvider(FaceRecognitionProvider):
                 "quality": face.quality.to_dict(),
             }
 
-        # Canonical alignment
-        aligned = self.aligner.align(candidate_image_bytes, face)
-
-        # Extract candidate embedding
-        cand_embedding = self.embedder.embed(aligned)
+        cand_embedding = self.embedder.embed_image(self.aligner.align_image(rgb, face))
 
         # 1:1 Biometric Comparison
         decision = self.verifier.compare(template_embedding, cand_embedding)
 
         # Passive Presentation Attack Detection (Liveness)
-        liveness_decision = self.liveness.check_liveness(candidate_image_bytes, face, context)
+        liveness_decision = self.liveness.check_image_liveness(rgb, face)
 
         effective_verified = decision.verified
         effective_status = decision.status

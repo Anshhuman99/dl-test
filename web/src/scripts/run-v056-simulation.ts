@@ -251,7 +251,7 @@ async function sampleResources() {
 async function simulate(origin: string) {
   await initDatabase(pool);
   const runId = randomUUID().slice(0, 8);
-  const release = optimized ? 'v0.6 isolated proctoring' : scale ? 'v0.6' : 'v0.5.6';
+  const release = optimized ? 'v0.6.1 performance optimization' : scale ? 'v0.6' : 'v0.5.6';
   const { rows: [tenant] } = await pool.query(
     'INSERT INTO institutions (name, slug) VALUES ($1, $2) RETURNING id',
     [`Isolated ${release} simulation`, 'simulation-' + runId],
@@ -405,18 +405,18 @@ async function simulate(origin: string) {
       const result = await request(origin, candidate.token, 'submit', `/api/student/attempts/${candidate.attemptId}/submit`);
       if (Number(result?.result?.score) === questions.length) correctSubmissions += 1;
     }));
+    if (optimized) {
+      const drainDeadline = performance.now() + 65_000;
+      while (performance.now() < drainDeadline) {
+        const { rowCount } = await pool.query("SELECT 1 FROM webcam_jobs WHERE institution_id = $1 AND status = 'pending' LIMIT 1", [tenant.id]);
+        if (!rowCount) break;
+        await sleep(250);
+      }
+    }
   } finally {
     clearInterval(sampler);
     clearInterval(monitorPolling);
     await rosterInFlight;
-  }
-
-  if (optimized) {
-    for (let i = 0; i < 120; i++) {
-      const { rowCount } = await pool.query("SELECT 1 FROM webcam_jobs WHERE institution_id = $1 AND status = 'pending' LIMIT 1", [tenant.id]);
-      if (!rowCount) break;
-      await sleep(250);
-    }
   }
   const queue = optimized ? (await pool.query(
     `SELECT status, count(*)::int AS count,
@@ -428,12 +428,24 @@ async function simulate(origin: string) {
     `SELECT count(*) FILTER (WHERE status = 'SUBMITTED' AND score = $3)::int AS correct
        FROM exam_attempts WHERE institution_id = $1 AND exam_id = $2`, [tenant.id, exam.id, questions.length],
   );
-  const { rows: snapshotRows } = await pool.query(
-    `SELECT DISTINCT event.attempt_id FROM proctoring_events event
-       JOIN proctoring_evidence evidence ON evidence.event_id = event.id AND evidence.institution_id = event.institution_id
-       WHERE event.institution_id = $1 AND event.event_type = 'FACE_ABSENT' AND evidence.kind = 'snapshot'`, [tenant.id],
+  const { rows: snapshotRows } = await pool.query<{ attempt_id: string; persist_ms: number }>(
+    `SELECT event.attempt_id,
+            extract(epoch FROM (event.metadata->>'evidenceChangedAt')::timestamptz - event.server_created_at)::float8 * 1000 AS persist_ms
+       FROM proctoring_events event
+       JOIN proctoring_evidence evidence ON evidence.event_id = event.evidence_id AND evidence.institution_id = event.institution_id
+       WHERE event.institution_id = $1 AND event.event_type = 'FACE_ABSENT' AND evidence.kind = 'snapshot'
+         AND EXISTS (
+           SELECT 1 FROM proctoring_privacy_audit audit WHERE audit.institution_id = event.institution_id
+             AND audit.subject_id = event.id AND audit.action = 'EVIDENCE_CAPTURED'
+         )`, [tenant.id],
   );
-  const storedEvidence = snapshotRows.filter(row => requiredEvidence.has(row.attempt_id)).length;
+  const storedEvidence = new Set(snapshotRows.map(row => row.attempt_id).filter(id => requiredEvidence.has(id))).size;
+  const { rows: [candidateCoverage] } = optimized ? await pool.query<{ complete: number }>(
+    `SELECT count(*)::int AS complete FROM (
+       SELECT attempt_id FROM webcam_jobs WHERE institution_id = $1
+       GROUP BY attempt_id HAVING count(*) = 5 AND bool_and(status = 'done')
+     ) completed`, [tenant.id],
+  ) : { rows: [{ complete: 0 }] };
 
   const { rows: [persisted] } = await pool.query(
     `SELECT count(*)::int AS count, count(*) FILTER (WHERE sa.selected_option_id = q.correct)::int AS correct
@@ -487,8 +499,9 @@ async function simulate(origin: string) {
     host: { platform: platform(), arch: arch(), logicalCpu: availableParallelism(), memoryGiB: +(totalmem() / 2 ** 30).toFixed(2) },
     count, activeAtStart, matches, correctSubmissions, durableCorrectSubmissions: submissionAudit.correct,
     correctDeadlines, sampleIntervalMs: interval, biometricWindowMs,
-    queue: { accepted: acceptedJobs.size, statuses: queue },
-    requiredEvidence: { expected: requiredEvidence.size, stored: storedEvidence },
+    queue: { accepted: acceptedJobs.size, completeCandidates: candidateCoverage.complete, statuses: queue },
+    requiredEvidence: { expected: requiredEvidence.size, stored: storedEvidence,
+      alertToPersistenceMs: distribution(snapshotRows.map(row => row.persist_ms)) },
     durationSeconds: +((performance.now() - samplingSince) / 1000).toFixed(2),
     http: Object.fromEntries([...totals].map(([name, { ok, failed, failures, times }]) =>
       [name, { ok, failed, failures, latencyMs: distribution(times) }])),
@@ -511,7 +524,7 @@ async function simulate(origin: string) {
   const evidence = requiredEvidence.size === storedEvidence;
   const full = critical && monitoring && evidence && matches === count &&
     Object.values(observationCoverage).every(value => value === count) &&
-    (!optimized || (queue.length === 1 && queue[0].status === 'done' && queue[0].count === count * 5)) &&
+    (!optimized || (queue.length === 1 && queue[0].status === 'done' && queue[0].count === count * 5 && candidateCoverage.complete === count)) &&
     !dbProbeFailures && [...totals.entries()].every(([key, value]) => key.endsWith('Retry') || !value.failed);
   const output = join(runDir!, `${optimized ? 'optimized' : scale ? 'scale' : 'simulation'}-${count}.json`);
   const result = { ...report, acceptance: { critical, monitoring, evidence, full } };
