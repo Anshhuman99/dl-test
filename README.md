@@ -1,168 +1,123 @@
-# DI Test — Phase 01 Foundation
+# DI Test
 
-DI Test is a computer-based testing (CBT) platform designed for colleges, coaching institutes, and institutional computer laboratories.
+DI Test is a computer-based examination platform for colleges, coaching institutes, and computer labs. It supports multiple institutions in one deployment and keeps each institution’s exams, users, results, and proctoring records scoped to that institution.
 
-This repository represents **Phase 01 Foundation**: the initial application skeleton, development tooling, environment variable handling, PostgreSQL connectivity layer, minimal application shell, and automated test infrastructure.
+## What it does
 
----
+- **Administrators** manage their institution’s users, departments, batches, and lab workstations.
+- **Teachers** build and schedule exams, manage question banks and candidate allocations, monitor live sessions, and review results.
+- **Students** take timed exams, resume interrupted attempts, and recover answers queued while offline. The server enforces deadlines and scores submissions.
+- **Invigilators** can use configurable identity checks, webcam observations, and evidence retention. Proctoring alerts record observations for human review.
 
-## Technical Stack
+## Run locally
 
-- **Framework**: Next.js 16 (App Router)
-- **Language**: TypeScript (Strict mode)
-- **Styling**: Tailwind CSS
-- **Database**: PostgreSQL (Driver: `pg`)
-- **Testing**: Vitest
-- **Linting**: ESLint
-- **CI/CD**: GitHub Actions
+You’ll need **Node.js 22**, npm, and a running **PostgreSQL 16 or later** instance. Create an empty database for local development. Redis is optional when running a single web process.
 
----
+From a fresh checkout:
 
-## Project Structure
-
-```text
-di-test/
-├── .github/
-│   └── workflows/
-│       └── ci.yml               # GitHub Actions CI pipeline
-├── database/                    # Database migrations & schemas
-├── face-service/                # Face verification service (Reserved for Phase 07)
-├── specs/                       # Phase specifications
-│   └── phase-01-foundation.md   # Active phase spec
-├── tests/                       # Global & E2E tests
-├── web/                         # Next.js web application
-│   ├── src/
-│   │   ├── app/                 # Next.js App Router (homepage & /api/health)
-│   │   └── lib/
-│   │       ├── db.ts            # PostgreSQL pool & health check connectivity layer
-│   │       ├── db.unit.test.ts  # Error sanitization unit tests
-│   │       └── db.integration.test.ts # SELECT 1 connectivity integration tests
-│   ├── .env.example             # Template for environment variables
-│   ├── package.json             # Web package configuration
-│   └── vitest.config.mts        # Test runner configuration
-├── .env.example                 # Root environment template
-├── .gitignore                   # Git ignore rules (strictly ignores secrets/.env)
-├── package.json                 # Workspace root package configuration
-├── AGENT.md                     # Permanent AI coding agent instructions
-├── PRD.md                       # Product requirements document
-├── ROADMAP.md                   # Development roadmap
-└── README.md                    # Project documentation
+```sh
+git clone https://github.com/Anshhuman99/dl-test.git di-test
+cd di-test
+npm ci --workspace=web
+cp web/.env.example web/.env
 ```
 
----
+Set `DATABASE_URL` in `web/.env` to your development database. Then create the schema and load the demo data:
 
-## Prerequisites
-
-- **Node.js**: v20.0.0 or newer (v22 recommended)
-- **PostgreSQL**: v15 or newer running locally or accessible via network
-
----
-
-## Environment Configuration
-
-1. Copy `.env.example` to `.env`:
-   ```bash
-   cp .env.example .env
-   ```
-2. Configure database credentials in `.env`:
-   ```env
-   # Provide either DATABASE_URL:
-   DATABASE_URL="postgresql://username:password@localhost:5432/di_test"
-
-   # Or individual parameters:
-   DB_HOST="localhost"
-   DB_PORT="5432"
-   DB_NAME="di_test"
-   DB_USER="postgres"
-   DB_PASSWORD="your_password"
-   DB_SSL="false"
-
-   NODE_ENV="development"
-   PORT="3000"
-   ```
-
-> **Security Note**: `.env` is explicitly ignored by Git (`.gitignore`). Never commit real credentials or secrets to version control.
-
----
-
-## Installation & Verification Commands
-
-Run the following commands from the `di-test` directory:
-
-### 1. Install Dependencies
-```bash
-npm install
-```
-
-### 2. Run Linter
-```bash
-npm run lint
-```
-
-### 3. Run Automated Tests
-```bash
-npm test
-```
-The test suite executes:
-- **Unit Tests**: Verifies that database errors are properly sanitized, sensitive credentials/passwords/hosts are never leaked to clients, and config fallbacks work correctly.
-- **Integration Tests**: Verifies that `checkDatabaseHealth()` connects to PostgreSQL, executes `SELECT 1 AS health_check`, and measures latency.
-- **Failure Tests**: Verifies that when credentials are bad or connection is refused, a controlled error is returned without exposing secrets or stack traces.
-- **API Tests**: Verifies that `GET /api/health` returns HTTP 200 on success and HTTP 503 on failure.
-
-### 4. Build for Production
-```bash
-npm run build
-```
-
-### 5. Start Development Server
-```bash
+```sh
+npm run db:seed
 npm run dev
 ```
-Open [http://localhost:3000](http://localhost:3000) to view the minimal application shell.
 
----
+Open [localhost:3000](http://localhost:3000). The demo accounts share the password `Password123!`.
 
-## Health Check Endpoint
+| Role | Demo account |
+| --- | --- |
+| Administrator | `admin_a@apex.edu` |
+| Teacher | `teacher_a@apex.edu` |
+| Student | `student_a@apex.edu` |
 
-- **Route**: `GET /api/health`
-- **Success Response** (`HTTP 200`):
-  ```json
-  {
-    "status": "ok",
-    "timestamp": "2026-09-16T18:07:59.775Z",
-    "application": "DI Test",
-    "phase": "scale-and-availability",
-    "version": "0.6.0",
-    "redis": "connected",
-    "database": {
-      "status": "connected",
-      "query": "SELECT 1 AS health_check",
-      "result": 1,
-      "latencyMs": 5
-    }
-  }
-  ```
-- **Degraded Response** (`HTTP 503`):
-  ```json
-  {
-    "status": "error",
-    "timestamp": "2026-09-16T18:08:00.000Z",
-    "application": "DI Test",
-    "phase": "scale-and-availability",
-    "version": "0.6.0",
-    "redis": "connected",
-    "database": {
-      "status": "disconnected",
-      "query": "SELECT 1 AS health_check",
-      "error": "Database connection refused: server is unreachable."
-    }
-  }
-  ```
+The seed command updates demo accounts. Run it against a disposable local database.
 
----
+### Enable biometric features
 
-## v0.6 scale and availability
+Install **Python 3.11** and ensure `unzip` is available. From the repository root, install the Python dependencies and provision the InsightFace model files:
 
-See the [scaled deployment runbook](v0.6/operations.md) and [measured validation results](v0.6/validation.md).
+```sh
+python3.11 -m venv face-service/.venv
+face-service/.venv/bin/python -m pip install -r face-service/requirements.txt
+./scripts/fetch-buffalo-l-models.sh
+```
 
-See the [concurrency runbook](v0.6/concurrency-operations.md) for isolated proctoring and webcam queue configuration, and the [concurrency validation report](v0.6/concurrency-validation.md) for the five-tier benchmark results.
+Set `FACE_SERVICE_URL=http://127.0.0.1:8000` in `web/.env`. Generate a stable key with `openssl rand -hex 32` and set it as `BIOMETRIC_ENCRYPTION_KEY`. Keep it outside Git.
+
+Start the face service in a second terminal from the repository root:
+
+```sh
+FACE_SERVICE_BIND_HOST=127.0.0.1 face-service/.venv/bin/python face-service/app.py 8000
+```
+
+If you configure custom `FACE_SERVICE_SECRET` or `BIOMETRIC_SIGNING_KEY` values, provide the same values to the web app and face service. See the model provider’s terms for the separately downloaded weights. [InsightFace model terms](https://github.com/deepinsight/insightface#license)
+
+## Architecture
+
+The scaled deployment runs the same Next.js and TypeScript application in separate core and proctoring processes. Nginx routes biometric traffic away from the exam APIs. PostgreSQL stores exam state, proctoring records, and encrypted webcam jobs. Redis coordinates short-lived state and broadcasts committed events to live monitors over WebSockets. The Python service uses ONNX Runtime for face detection and identity verification.
+
+```mermaid
+flowchart LR
+    Browser["Candidate and invigilator browsers"] --> Gateway["Nginx"]
+    Gateway --> Core["Next.js exam APIs and live monitors"]
+    Gateway --> Proctoring["Next.js biometric APIs and queue workers"]
+    Core --> DB[("PostgreSQL")]
+    Proctoring --> DB
+    Proctoring --> Face["Python and ONNX Runtime"]
+    Proctoring --> Redis[("Redis")]
+    Redis --> Core
+```
+
+## Verified capacity
+
+The synthetic v0.6 benchmark ran on one host with 10 logical CPUs and 16 GiB of RAM. It exercised timed attempts, answer writes, submissions, identity checks, five-second webcam sampling, required snapshots, and live monitoring.
+
+![Latency under load. End-to-end monitoring p95 rises from 8 ms at 100 candidates to 8,516 ms at 1,000, crossing the 500 ms target between 250 and 500 candidates.](docs/assets/concurrency-latency.png)
+
+![Workload completion. All answer, deadline, and submission checks pass at each tier. Identity matches and analyzed frames decline under load, and required snapshots fall from 5 of 5 at 100 candidates to 2 of 13 at 250 and zero at higher tiers.](docs/assets/concurrency-completion.png)
+
+| Candidates | Critical exam checks | Required snapshots | End-to-end monitoring p95 |
+| ---: | --- | ---: | ---: |
+| 100 | Pass | 5/5 | 8 ms |
+| 250 | Pass | 2/13 | 110 ms |
+| 500 | Pass | 0/25 | 3,301 ms |
+| 750 | Pass | 0/38 | 4,951 ms |
+| 1,000 | Pass | 0/50 | 8,516 ms |
+
+**The full workload passed at 100 candidates.** At 1,000, all 5,000 answers persisted, all 1,000 deadlines matched, and all 1,000 submissions scored correctly. Answer latency reached 9.5 s at p95. Physical lab and Docker runtime validation remain open. [Benchmark methodology and results](v0.6/concurrency-validation.md)
+
+## Checks and deployment
+
+```sh
+npm run lint
+npm test
+npm run build
+(cd face-service && .venv/bin/python -m unittest -q)
+```
+
+The web test suite uses a disposable PostgreSQL database and the Python biometric dependencies. With the model files in place, the suite can start the local face service on port 8000. Set `REDIS_TEST_URL` to an isolated Redis instance to include Redis integration tests.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/health/live` | Application liveness |
+| `GET /api/health/ready` | PostgreSQL connectivity and application readiness |
+| `GET /api/health` | Application version, database, connection pool, and Redis diagnostics |
+
+For a scaled or shared installation, follow the runbooks for TLS, migrations, secrets, replica sizing, and backup and restore. [Deployment runbook](v0.6/operations.md) · [Concurrency runbook](v0.6/concurrency-operations.md)
+
+| Directory | Contents |
+| --- | --- |
+| `web/` | Next.js application, API routes, and Vitest suite |
+| `face-service/` | Python biometric service, tests, and worker benchmark |
+| `database/` | PostgreSQL schema and migrations |
+| `deploy/` | Nginx configuration |
+| `v0.5/`, `v0.6/` | Release specifications, runbooks, and validation reports |
+
+[Product requirements](PRD.md) · [Roadmap](ROADMAP.md) · [Engineering guidelines](AGENT.md)
