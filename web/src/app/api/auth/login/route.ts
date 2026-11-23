@@ -7,12 +7,16 @@ import {
   getDashboardUrlForRole,
   SafeUser,
   Role,
+  isSafeRequestOrigin,
+  extractTokenFromRequest,
+  revokeSession,
 } from '@/lib/auth';
 import { checkRateLimit, RateLimitUnavailable, resetRateLimit } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: Request) {
+  if (!isSafeRequestOrigin(request)) return NextResponse.json({ error: 'Cross-origin request rejected' }, { status: 403 });
   try {
     // 1. Rate Limiting Check (10 attempts per minute per IP / client key)
     const clientIp = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 
@@ -98,6 +102,9 @@ export async function POST(request: Request) {
 
     // Create secure server-side session
     const token = await createSession(userRow.id);
+    // A successful reauthentication replaces the credential supplied by this client.
+    const previousToken = extractTokenFromRequest(request);
+    if (previousToken) await revokeSession(previousToken);
 
     const safeUser: SafeUser = {
       id: userRow.id,
@@ -119,7 +126,6 @@ export async function POST(request: Request) {
           name: userRow.institution_name,
           slug: userRow.institution_slug,
         },
-        token, // Included for API/curl test convenience
         dashboardUrl,
       },
       { status: 200 }

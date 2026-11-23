@@ -519,7 +519,8 @@ export function signTemplate(
   userId: string,
   institutionId: string,
   embedding: number[],
-  modelName: string = 'InsightFace-buffalo_l-w600k_r50'
+  modelName: string = 'InsightFace-buffalo_l-w600k_r50',
+  legacy = false,
 ): string {
   const secret = process.env.BIOMETRIC_SIGNING_KEY || process.env.FACE_SERVICE_SECRET || DEFAULT_FACE_SECRET;
   const isProd = process.env.NODE_ENV === 'production' || process.env.ENV === 'production';
@@ -527,6 +528,25 @@ export function signTemplate(
     throw new Error('FATAL: Production deployment requires a dedicated, non-default BIOMETRIC_SIGNING_KEY.');
   }
   const hmac = crypto.createHmac('sha256', secret);
+  if (!legacy) {
+    hmac.update('di-template-v2\0');
+    for (const value of [templateId, userId, institutionId, modelName]) {
+      const data = Buffer.from(value, 'utf8');
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(data.length);
+      hmac.update(size).update(data);
+    }
+    const count = Buffer.alloc(4);
+    count.writeUInt32BE(embedding.length);
+    hmac.update(count);
+    for (const value of embedding) {
+      if (!Number.isFinite(value)) throw new Error('Invalid embedding value');
+      const bytes = Buffer.alloc(8);
+      bytes.writeDoubleBE(value);
+      hmac.update(bytes);
+    }
+    return `v2:${hmac.digest('hex')}`;
+  }
   let payload = `${templateId}:${userId}:${institutionId}:${modelName}:${embedding.length}`;
   if (embedding.length >= 8) {
     const sample = embedding.slice(0, 4).concat(embedding.slice(-4)).map((x) => x.toFixed(4)).join(',');
@@ -545,8 +565,8 @@ export function verifyTemplateIntegrity(
   const tplRecord = template as unknown as Record<string, unknown>;
   const modelName = template.modelName || (tplRecord.model_name as string) || 'InsightFace-buffalo_l-w600k_r50';
   const templateId = template.templateId || (tplRecord.template_id as string) || '';
-  const expected = signTemplate(templateId, userId, institutionId, template.embedding, modelName);
   try {
+    const expected = signTemplate(templateId, userId, institutionId, template.embedding, modelName, !template.signature.startsWith('v2:'));
     const sigBuf = Buffer.from(template.signature);
     const expBuf = Buffer.from(expected);
     if (sigBuf.length !== expBuf.length) return false;

@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
-import { extractTokenFromRequest, revokeSession, clearSessionCookie } from '@/lib/auth';
+import { extractTokenFromRequest, revokeSession, clearSessionCookie, isSafeRequestOrigin } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: Request) {
+  if (!isSafeRequestOrigin(request)) return NextResponse.json({ error: 'Cross-origin request rejected' }, { status: 403 });
   try {
     const token = extractTokenFromRequest(request);
     if (token) {

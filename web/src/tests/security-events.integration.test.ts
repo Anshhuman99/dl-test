@@ -84,11 +84,23 @@ describe('Phase 08 Acceptance Tests: Security & Audit Events', () => {
   });
 
   describe('1. Security Event Ingestion & Threat Scoring', () => {
+    it('rejects forged administrative events and client-chosen severity', async () => {
+      for (const payload of [
+        { eventType: 'PROCTOR_FLAG' },
+        { eventType: 'TAB_BLUR', severity: 'INFO' },
+        { eventType: 'NOT_AN_EVENT' },
+      ]) {
+        const res = await postSecurityEventHandler(req('POST', studentTokenA, payload), {
+          params: Promise.resolve({ attemptId: attemptAId }),
+        });
+        expect(res.status).toBe(400);
+      }
+    });
     it('records WARNING event (TAB_BLUR) and deducts 5 points from integrity score', async () => {
       const res = await postSecurityEventHandler(
         req('POST', studentTokenA, {
           eventType: 'TAB_BLUR',
-          details: { reason: 'visibility_hidden' },
+          details: { reason: 'visibility_hidden', source: 'trusted_service' },
         }),
         { params: Promise.resolve({ attemptId: attemptAId }) }
       );
@@ -98,6 +110,8 @@ describe('Phase 08 Acceptance Tests: Security & Audit Events', () => {
       expect(data.success).toBe(true);
       expect(data.integrityScore).toBe(95); // 100 - 5
       expect(data.violationCount).toBe(1);
+      const event = await pool.query('SELECT details FROM exam_audit_events WHERE id = $1', [data.eventId]);
+      expect(event.rows[0].details.source).toBe('candidate_reported');
     });
 
     it('records CRITICAL event (FULLSCREEN_EXIT) and deducts 15 points', async () => {

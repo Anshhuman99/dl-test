@@ -14,6 +14,8 @@ import hmac
 import hashlib
 import json
 import logging
+import math
+import struct
 from typing import Dict, Any, Optional
 
 INSECURE_DEFAULT_SECRET = "di-test-internal-face-secret-v052"
@@ -99,12 +101,25 @@ def compute_template_signature(
     institution_id: str,
     embedding: list,
     model_name: str,
-    secret: Optional[str] = None
+    secret: Optional[str] = None,
+    legacy: bool = False,
 ) -> str:
     """
     Produces HMAC-SHA256 signature protecting biometric template from tampering.
     """
     key = get_signing_key(secret)
+    if not legacy:
+        mac = hmac.new(key, b"di-template-v2\x00", hashlib.sha256)
+        for value in (template_id, user_id, institution_id, model_name):
+            encoded = value.encode("utf-8")
+            mac.update(struct.pack(">I", len(encoded)))
+            mac.update(encoded)
+        mac.update(struct.pack(">I", len(embedding)))
+        for value in embedding:
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError("Invalid embedding value")
+            mac.update(struct.pack(">d", value))
+        return "v2:" + mac.hexdigest()
     payload = f"{template_id}:{user_id}:{institution_id}:{model_name}:{len(embedding)}"
     # Include first and last 4 features for tight integrity
     if len(embedding) >= 8:
@@ -131,14 +146,20 @@ def verify_template_signature(
     embedding = template_data.get("embedding", [])
     model_name = template_data.get("model_name", "")
 
-    expected_sig = compute_template_signature(
-        template_id=template_id,
-        user_id=user_id,
-        institution_id=institution_id,
-        embedding=embedding,
-        model_name=model_name,
-        secret=secret,
-    )
+    if not isinstance(sig, str):
+        return False
+    try:
+        expected_sig = compute_template_signature(
+            template_id=template_id,
+            user_id=user_id,
+            institution_id=institution_id,
+            embedding=embedding,
+            model_name=model_name,
+            secret=secret,
+            legacy=not sig.startswith("v2:"),
+        )
+    except (ValueError, TypeError, OverflowError, struct.error):
+        return False
     return hmac.compare_digest(sig, expected_sig)
 
 

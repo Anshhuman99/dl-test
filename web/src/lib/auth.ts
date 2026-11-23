@@ -9,6 +9,11 @@ export const ROLES: Role[] = ['ADMIN', 'TEACHER', 'STUDENT'];
 export const SESSION_COOKIE_NAME = 'di_session';
 export const SESSION_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
 
+function sessionKey(token: string): string | null {
+  if (!/^[a-f0-9]{64}$/.test(token)) return null;
+  return `sha256:${crypto.createHash('sha256').update(token, 'utf8').digest('hex')}`;
+}
+
 export interface SafeUser {
   id: string;
   institutionId: string;
@@ -52,7 +57,7 @@ export async function createSession(userId: string, poolOverride?: Pool): Promis
   await pool.query(
     `INSERT INTO sessions (id, user_id, expires_at)
      VALUES ($1, $2, $3)`,
-    [token, userId, expiresAt.toISOString()]
+    [sessionKey(token), userId, expiresAt.toISOString()]
   );
 
   return token;
@@ -63,13 +68,15 @@ export async function createSession(userId: string, poolOverride?: Pool): Promis
  */
 export async function revokeSession(token: string, poolOverride?: Pool): Promise<boolean> {
   if (!token || typeof token !== 'string') return false;
+  const key = sessionKey(token);
+  if (!key) return false;
   const pool = poolOverride || getDatabasePool();
 
   const res = await pool.query(
     `UPDATE sessions
      SET revoked_at = NOW()
-     WHERE id = $1 AND revoked_at IS NULL`,
-    [token]
+     WHERE id IN ($1, $2) AND revoked_at IS NULL`,
+    [key, token]
   );
 
   return (res.rowCount ?? 0) > 0;
@@ -82,9 +89,12 @@ export async function validateSession(
   token: string,
   poolOverride?: Pool
 ): Promise<AuthContext | null> {
-  if (!token || typeof token !== 'string' || token.trim().length === 0) {
+  if (!token || typeof token !== 'string') {
     return null;
   }
+
+  const key = sessionKey(token);
+  if (!key) return null;
 
   const pool = poolOverride || getDatabasePool();
 
@@ -110,10 +120,10 @@ export async function validateSession(
      FROM sessions s
      JOIN users u ON u.id = s.user_id
      JOIN institutions i ON i.id = u.institution_id
-     WHERE s.id = $1
+     WHERE s.id IN ($1, $2)
        AND s.revoked_at IS NULL
        AND s.expires_at > NOW()`,
-    [token.trim()]
+    [key, token]
   );
 
   if (res.rows.length === 0) {
@@ -167,7 +177,12 @@ export function parseCookies(cookieHeader: string | null): Record<string, string
     const key = pair.slice(0, idx).trim();
     const val = pair.slice(idx + 1).trim();
     if (key) {
-      cookies[key] = decodeURIComponent(val);
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        // A malformed cookie is not a valid credential.
+        continue;
+      }
     }
   }
 
@@ -220,6 +235,9 @@ export async function requireAuth(
   request: Request,
   poolOverride?: Pool
 ): Promise<{ auth: AuthContext; errorResponse: null } | { auth: null; errorResponse: NextResponse }> {
+  if (!isSafeRequestOrigin(request)) {
+    return { auth: null, errorResponse: NextResponse.json({ error: 'Cross-origin request rejected' }, { status: 403 }) };
+  }
   const auth = await authenticateRequest(request, poolOverride);
   if (!auth) {
     return {
@@ -232,6 +250,24 @@ export async function requireAuth(
   }
 
   return { auth, errorResponse: null };
+}
+
+/** Reject browser cross-origin state changes, including login and logout CSRF. */
+export function isSafeRequestOrigin(request: Request): boolean {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(request.method.toUpperCase())) return true;
+  const fetchSite = request.headers.get('sec-fetch-site');
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site') return false;
+  const origin = request.headers.get('origin');
+  if (!origin) return true; // Non-browser API clients do not necessarily send Origin.
+  try {
+    const parsed = new URL(origin);
+    const host = request.headers.get('host') || new URL(request.url).host;
+    return ['http:', 'https:'].includes(parsed.protocol) &&
+      (process.env.NODE_ENV !== 'production' || parsed.protocol === 'https:') &&
+      parsed.host.toLowerCase() === host.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 /**

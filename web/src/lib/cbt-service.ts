@@ -766,7 +766,7 @@ export async function startOrResumeAttempt(
     throw new ServiceError('This examination has not started yet.', 400);
   }
 
-  if (exam.ends_at && new Date(exam.ends_at) < now) {
+  if (exam.ends_at && new Date(exam.ends_at) <= now) {
     throw new ServiceError('This examination schedule window has ended.', 400);
   }
 
@@ -812,7 +812,7 @@ export async function startOrResumeAttempt(
     }
 
     // Check if expired while in-progress
-    if (existing.status === 'IN_PROGRESS' && new Date(existing.expires_at) < now) {
+    if (existing.status === 'IN_PROGRESS' && new Date(existing.expires_at) <= now) {
       // Auto-submit expired attempt
       await submitExamAttempt(attemptId, institutionId, studentId);
     }
@@ -998,7 +998,7 @@ export async function saveStudentAnswer(
        WHERE id = $1 AND institution_id = $2 AND student_id = $3
        FOR SHARE
      ), attempt AS MATERIALIZED (
-       SELECT *, expires_at < clock_timestamp() AS expired FROM locked_attempt
+       SELECT *, expires_at <= clock_timestamp() AS expired FROM locked_attempt
      ), target AS (
        SELECT q.id AS question_id, o.id AS option_id, o.label
        FROM attempt a

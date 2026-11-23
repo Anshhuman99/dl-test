@@ -493,8 +493,10 @@ class BuffaloLFaceRecognitionProvider(FaceRecognitionProvider):
 
         # 1. Enforce biometric template integrity check (fail closed on tampering or missing signature)
         from security import verify_template_signature
-        t_user_id = reference_template.get("user_id") or (context.get("user_id") if context else "")
-        t_inst_id = reference_template.get("institution_id") or (context.get("institution_id") if context else "")
+        # When the caller supplies an expected identity, it must bind verification;
+        # the signed template's own identifiers cannot override that expectation.
+        t_user_id = context.get("user_id", "") if context and "user_id" in context else reference_template.get("user_id", "")
+        t_inst_id = context.get("institution_id", "") if context and "institution_id" in context else reference_template.get("institution_id", "")
         if not reference_template.get("signature") or not verify_template_signature(reference_template, user_id=t_user_id, institution_id=t_inst_id):
             return {
                 "verified": False,

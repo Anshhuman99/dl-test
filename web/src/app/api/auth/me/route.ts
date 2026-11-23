@@ -14,7 +14,6 @@ export async function GET(request: Request) {
       user: auth.user,
       institution: auth.institution,
       session: {
-        id: auth.session.id,
         expiresAt: auth.session.expiresAt,
       },
     },

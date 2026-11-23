@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Pool } from 'pg';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { getDatabasePool, closeDatabasePool } from '@/lib/db';
 import {
   seedDatabase,
@@ -61,7 +64,7 @@ async function login(
   });
   const res = await loginHandler(req);
   const data = (await res.json()) as LoginResponseData;
-  return { token: data.token as string, res, data };
+  return { token: res.headers.get('set-cookie')?.match(/(?:^|,\s*)di_session=([^;]+)/)?.[1] || '', res, data };
 }
 
   // Helper to create authenticated Request
@@ -88,6 +91,23 @@ async function login(
   // AT-01: Login
   // --------------------------------------------------------------------------
   describe('AT-01: Login', () => {
+    it('migrates legacy session IDs without exposing the token and can be rerun', async () => {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('CREATE TEMP TABLE sessions (id varchar(128) PRIMARY KEY) ON COMMIT DROP');
+        const raw = 'ab'.repeat(32);
+        await client.query('INSERT INTO sessions (id) VALUES ($1)', [raw]);
+        const sql = readFileSync(resolve(process.cwd(), '../database/migrations/013_hash_session_tokens.sql'), 'utf8');
+        await client.query(sql);
+        await client.query(sql);
+        const rows = await client.query('SELECT id FROM sessions');
+        expect(rows.rows).toEqual([{ id: `sha256:${createHash('sha256').update(raw).digest('hex')}` }]);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
+    });
     it('creates authenticated session and returns correct dashboard for valid credentials', async () => {
       // 1. Admin A
       const adminLogin = await login('admin_a@apex.edu');
@@ -97,6 +117,12 @@ async function login(
       expect(adminLogin.data.dashboardUrl).toBe('/dashboard/admin');
       expect(typeof adminLogin.token).toBe('string');
       expect(adminLogin.token.length).toBe(64);
+      expect(adminLogin.data.token).toBeUndefined();
+      const storedId = `sha256:${createHash('sha256').update(adminLogin.token).digest('hex')}`;
+      const sessions = await pool.query('SELECT id FROM sessions WHERE id = ANY($1::text[])', [[adminLogin.token, storedId]]);
+      expect(sessions.rows.map(row => row.id)).toEqual([storedId]);
+      const me = await meHandler(authRequest('http://localhost:3000/api/auth/me', adminLogin.token));
+      expect((await me.json()).session.id).toBeUndefined();
 
       // 2. Teacher A
       const teacherLogin = await login('teacher_a@apex.edu');
@@ -116,6 +142,20 @@ async function login(
       expect(failed.res.status).toBe(401);
       expect(failed.data.token).toBeUndefined();
       expect(failed.data.error).toBe('Invalid email or password');
+    });
+
+    it('invalidates the previous credential after successful reauthentication', async () => {
+      const first = await login('student_a@apex.edu');
+      const res = await loginHandler(new Request('http://localhost:3000/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: `di_session=${first.token}` },
+        body: JSON.stringify({ email: 'student_a@apex.edu', password: 'Password123!' }),
+      }));
+      const replacement = res.headers.get('set-cookie')?.match(/di_session=([^;]+)/)?.[1] || '';
+      expect(res.status).toBe(200);
+      expect(replacement).not.toBe(first.token);
+      expect((await meHandler(authRequest('http://localhost:3000/api/auth/me', first.token))).status).toBe(401);
+      expect((await meHandler(authRequest('http://localhost:3000/api/auth/me', replacement))).status).toBe(200);
     });
 
     it('rejects non-existent email and creates no session', async () => {

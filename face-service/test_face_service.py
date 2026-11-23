@@ -349,6 +349,17 @@ class TestFaceVerificationService(unittest.TestCase):
 
         self.assertFalse(verify_template_signature(tampered_template, user_id="cand-42", institution_id="inst-9"))
 
+        wrong_identity = _provider.verify_face(template, raw_bytes, {"user_id": "different", "institution_id": "inst-9"})
+        self.assertFalse(wrong_identity["verified"])
+        self.assertTrue(wrong_identity["review_required"])
+
+        # Middle dimensions and sub-rounding changes were not covered by the old signature.
+        tampered_embedding = list(template["embedding"])
+        tampered_embedding[len(tampered_embedding) // 2] += 0.000001
+        tampered_template["embedding"] = tampered_embedding
+        self.assertTrue(template["signature"].startswith("v2:"))
+        self.assertFalse(verify_template_signature(tampered_template, user_id="cand-42", institution_id="inst-9"))
+
     # 6. Section 11: Liveness detection test cases
     #
     # Presentation attack tests use REAL transformed attack images (halftone print

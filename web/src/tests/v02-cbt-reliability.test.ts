@@ -42,8 +42,7 @@ describe('DI Test v0.2 Phase 2: CBT Reliability Integration Tests', () => {
       body: JSON.stringify({ email, password: pass }),
     });
     const res = await loginHandler(req as unknown as NextRequest);
-    const data = await res.json();
-    return data.token;
+    return res.headers.get('set-cookie')?.match(/di_session=([^;]+)/)?.[1] || '';
   }
 
   beforeAll(async () => {
