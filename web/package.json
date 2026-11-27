@@ -10,6 +10,7 @@
     "test": "vitest run --max-workers=1",
     "test:watch": "vitest",
     "test:scale": "tsx src/scripts/run-v056-simulation.ts --scale",
+    "platform:grant": "node --env-file=.env node_modules/.bin/tsx src/scripts/grant-platform-operator.ts",
     "db:seed": "node --env-file=.env node_modules/.bin/tsx src/scripts/seed.ts"
   },
   "dependencies": {

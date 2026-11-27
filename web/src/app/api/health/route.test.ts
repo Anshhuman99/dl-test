@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { NextRequest } from 'next/server';
 import { GET } from './route';
 import * as dbModule from '@/lib/db';
 
@@ -15,7 +16,7 @@ describe('API Route Integration Test: /api/health', () => {
       latencyMs: 3,
     });
 
-    const response = await GET();
+    const response = await GET(new NextRequest('http://localhost/api/health'));
     expect(response.status).toBe(200);
 
     const data = await response.json();
@@ -38,7 +39,7 @@ describe('API Route Integration Test: /api/health', () => {
       error: 'Database connection refused: server is unreachable.',
     });
 
-    const response = await GET();
+    const response = await GET(new NextRequest('http://localhost/api/health'));
     expect(response.status).toBe(503);
 
     const data = await response.json();

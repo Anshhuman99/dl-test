@@ -39,6 +39,24 @@ Open [localhost:3000](http://localhost:3000). The demo accounts share the passwo
 
 The seed command updates demo accounts. Run it against a disposable local database.
 
+### Add colleges and institutions
+
+Apply the database migrations before opening the administrator dashboard. On a new database, load `database/schema.sql` first. Use `database/apply-migrations.sh` with the same PostgreSQL connection as the app. The demo seed is optional.
+
+From the repository root, grant platform access to your existing active administrator:
+
+```sh
+npm --prefix web run platform:grant -- owner@example.edu
+```
+
+For a fresh database with no administrator, supply `DI_PLATFORM_INSTITUTION_NAME`, `DI_PLATFORM_INSTITUTION_SLUG`, `DI_PLATFORM_ADMIN_NAME`, and `DI_PLATFORM_ADMIN_PASSWORD` in the command environment, then run:
+
+```sh
+npm --prefix web run platform:grant -- owner@example.edu --new-institution
+```
+
+Sign in and choose **Manage colleges**. Enter the college's details and its first administrator's name, email, and initial password. Share the sign-in details securely with that administrator. They can sign in at `/login` and manage their own college's accounts. Each account email is unique across DI Test.
+
 ### Enable biometric features
 
 Install **Python 3.11** and ensure `unzip` is available. From the repository root, install the Python dependencies and provision the InsightFace model files:

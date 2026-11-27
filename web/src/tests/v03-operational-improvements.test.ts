@@ -74,7 +74,7 @@ describe('v0.3 Phase 6: Operational Improvements', () => {
 
   describe('Enhanced Service Health & Diagnostic Telemetry', () => {
     it('reports database latency, pool counters, and memory utilization', async () => {
-      const response = await getHealthHandler();
+      const response = await getHealthHandler(new NextRequest('http://localhost/api/health'));
       expect(response.status).toBe(200);
 
       const data = await response.json();

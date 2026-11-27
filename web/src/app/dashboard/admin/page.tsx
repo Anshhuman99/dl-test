@@ -7,6 +7,8 @@ import { getPilotReadinessReport } from '@/lib/pilot-service';
 import { SafeUser, Role } from '@/lib/auth';
 import { getPrivacyPolicy } from '@/lib/biometric-privacy';
 import { ProctorPrivacySettings } from './ProctorPrivacySettings';
+import Link from 'next/link';
+import { isPlatformOperator } from '@/lib/platform-institutions';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,7 +39,7 @@ export default async function AdminDashboardPage() {
   const studentsCount = initialUsers.filter((u) => u.role === 'STUDENT').length;
   const adminsCount = initialUsers.filter((u) => u.role === 'ADMIN').length;
 
-  const [readinessReport, privacyPolicy, enrollments] = await Promise.all([
+  const [readinessReport, privacyPolicy, enrollments, canManageInstitutions] = await Promise.all([
     getPilotReadinessReport(),
     getPrivacyPolicy(auth.user.institutionId, pool),
     pool.query(
@@ -46,6 +48,7 @@ export default async function AdminDashboardPage() {
         WHERE p.institution_id = $1 ORDER BY u.name`,
       [auth.user.institutionId],
     ),
+    isPlatformOperator(auth.user.id),
   ]);
 
   return (
@@ -62,9 +65,11 @@ export default async function AdminDashboardPage() {
               Institution Tenant Scope: <span className="text-neutral-200 font-mono">{auth.institution.id}</span>
             </p>
           </div>
-          <span className="px-3 py-1 rounded-full text-xs font-semibold bg-amber-950/80 text-amber-300 border border-amber-800/80 self-start sm:self-auto">
-            ADMIN Privilege
-          </span>
+          {canManageInstitutions && (
+            <Link href="/dashboard/platform" className="self-start rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 sm:self-auto">
+              Manage colleges
+            </Link>
+          )}
         </div>
 
         {/* Pilot Readiness Diagnostic Widget */}

@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getRedis } from '../../../../redis.mjs';
-import { version } from '../../../../package.json';
+import packageJson from '../../../../package.json';
 import { checkDatabaseHealth, getDatabasePool, getPoolMetrics } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(req?: NextRequest) {
-  const searchParams = req?.url ? new URL(req.url).searchParams : new URLSearchParams();
+export async function GET(req: NextRequest) {
+  const searchParams = req.nextUrl.searchParams;
   const probe = searchParams.get('probe');
   const timestamp = new Date().toISOString();
   const mem = process.memoryUsage();
@@ -53,7 +53,7 @@ export async function GET(req?: NextRequest) {
     timestamp,
     application: 'DI Test',
     phase: 'scale-and-availability',
-    version,
+    version: packageJson.version,
     redis: redis ? (redis.status === 'ready' ? 'connected' : 'unavailable') : 'disabled',
     database: {
       status: dbHealth.healthy ? 'connected' : 'disconnected',
