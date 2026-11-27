@@ -169,6 +169,8 @@ export function validatePublish(exam: ExamDetail): { canPublish: boolean; reason
     }
   }
 
+  if (exam.adaptiveSettings) return { canPublish: reasons.length === 0, reasons };
+
   if (!exam.questions || exam.questions.length === 0) {
     reasons.push('Exam must contain at least one question before publishing.');
   } else {

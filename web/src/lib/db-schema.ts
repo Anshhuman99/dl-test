@@ -550,6 +550,9 @@ export async function initDatabase(poolOverride?: Pool): Promise<void> {
 
   // Safely add any new columns to existing tables
   await pool.query(`
+    ALTER TABLE exams ADD COLUMN IF NOT EXISTS adaptive_settings JSONB;
+    ALTER TABLE exams ADD COLUMN IF NOT EXISTS adaptive_pool JSONB;
+    ALTER TABLE exam_attempts ADD COLUMN IF NOT EXISTS adaptive_state JSONB;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS department VARCHAR(100);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS batch VARCHAR(100);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE';

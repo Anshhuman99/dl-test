@@ -329,7 +329,13 @@ export async function disqualifyCandidate(
       disqualification_reason = $1,
       status = 'SUBMITTED',
       submitted_at = COALESCE(submitted_at, NOW()),
-      score = 0,
+      score = CASE WHEN adaptive_state IS NULL THEN 0 ELSE NULL END,
+      unanswered_count = CASE WHEN adaptive_state IS NULL THEN unanswered_count
+        WHEN adaptive_state->>'current' IS NULL THEN 0 ELSE 1 END,
+      correct_count = CASE WHEN adaptive_state IS NULL THEN correct_count
+        ELSE (SELECT COUNT(*) FROM jsonb_array_elements(adaptive_state->'responses') r WHERE (r->>'correct')::boolean) END,
+      incorrect_count = CASE WHEN adaptive_state IS NULL THEN incorrect_count
+        ELSE (SELECT COUNT(*) FROM jsonb_array_elements(adaptive_state->'responses') r WHERE NOT (r->>'correct')::boolean) END,
       updated_at = NOW()
     WHERE id = $2
   `,
@@ -356,7 +362,7 @@ export async function getLiveProctorData(
   const pool = getDatabasePool();
 
   const examRes = await pool.query(
-    `SELECT e.title, e.total_marks, (
+    `SELECT e.title, e.total_marks, (e.adaptive_pool->>'maxItems')::integer AS adaptive_max, (
        SELECT count(*) FROM questions q WHERE q.exam_id = e.id AND q.institution_id = e.institution_id
      ) AS total_q FROM exams e WHERE e.id = $1 AND e.institution_id = $2`,
     [examId, institutionId]
@@ -368,7 +374,7 @@ export async function getLiveProctorData(
 
   const exam = examRes.rows[0];
 
-  const totalQuestions = Number(exam.total_q);
+  const totalQuestions = Number(exam.adaptive_max ?? exam.total_q);
 
   const candidatesRes = await pool.query(
     `
@@ -385,11 +391,11 @@ export async function getLiveProctorData(
       ea.integrity_score,
       ea.is_disqualified,
       lw.station_code,
-      (
-        SELECT COUNT(*) 
-        FROM student_answers sa 
+      COALESCE(jsonb_array_length(ea.adaptive_state->'responses'), (
+        SELECT COUNT(*)
+        FROM student_answers sa
         WHERE sa.attempt_id = ea.id AND sa.selected_option_id IS NOT NULL
-      ) AS answered_count,
+      )) AS answered_count,
       (
         SELECT COUNT(*) 
         FROM exam_audit_events eae 
@@ -441,6 +447,7 @@ export async function getLiveProctorData(
       clientIp: row.client_ip || null,
       status: candStatus,
       answeredCount: Number(row.answered_count || 0),
+      ...(exam.adaptive_max && { adaptive: true }),
       totalQuestions,
       remainingSeconds,
       integrityScore: Number(row.integrity_score || 100),

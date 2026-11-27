@@ -16,7 +16,14 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
   webcamEvidenceMode?: EvidenceMode;
 }) {
   const router = useRouter();
-  const attempt = initialAttempt;
+  const [advancedAttempt, setAdvancedAttempt] = useState<AttemptDetail | null>(null);
+  const attempt = advancedAttempt && advancedAttempt.status === 'IN_PROGRESS' &&
+    initialAttempt.status === 'IN_PROGRESS' && !initialAttempt.isDisqualified &&
+    (advancedAttempt.adaptive?.answered ?? 0) > (initialAttempt.adaptive?.answered ?? 0)
+    ? advancedAttempt : initialAttempt;
+  const adaptive = attempt.adaptive;
+  const isAdaptive = Boolean(adaptive);
+  const committingAdaptive = useRef(false);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [answers, setAnswers] = useState<Record<string, StudentSavedAnswer>>(initialAttempt.answers);
   const [remainingSeconds, setRemainingSeconds] = useState(initialAttempt.remainingSeconds);
@@ -105,12 +112,12 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      void flushPendingQueue();
+      if (!isAdaptive) void flushPendingQueue();
     };
     const handleOffline = () => setIsOnline(false);
     let active = true;
     const restore = async () => {
-      const queued = await readPendingAnswers(attempt.id);
+      const queued = isAdaptive ? [] : await readPendingAnswers(attempt.id);
       if (!active) return;
       pendingQueue.current = queued;
       setPendingQueueCount(queued.length);
@@ -130,7 +137,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
     queueReady.current = restore();
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
-    const syncInterval = setInterval(() => void flushPendingQueue(), 8000);
+    const syncInterval = isAdaptive ? undefined : setInterval(() => void flushPendingQueue(), 8000);
 
     return () => {
       window.removeEventListener('online', handleOnline);
@@ -138,7 +145,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
       active = false;
       clearInterval(syncInterval);
     };
-  }, [attempt.id, flushPendingQueue]);
+  }, [attempt.id, flushPendingQueue, isAdaptive]);
 
   // Report security event to server
   const reportSecurityEvent = useCallback(
@@ -250,14 +257,45 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
   const handleAutoSubmit = useCallback(async () => {
     setSubmitting(true);
     try {
+      if (isAdaptive) {
+        const response = await fetch(`/api/student/attempts/${attempt.id}`, { cache: 'no-store' });
+        if (!response.ok) throw new Error('Could not synchronize the exam deadline.');
+        const { attempt: latest } = await response.json();
+        if (latest.status === 'SUBMITTED') {
+          router.replace(`/dashboard/student/cbt/${attempt.id}/result`);
+        } else if (latest.isDisqualified) {
+          router.refresh();
+        } else {
+          setAdvancedAttempt(latest);
+          setRemainingSeconds(Math.max(1, latest.remainingSeconds));
+          setSubmitting(false);
+        }
+        return;
+      }
       await fetch(`/api/student/attempts/${attempt.id}/submit`, {
         method: 'POST',
       });
       router.push(`/dashboard/student/cbt/${attempt.id}/result`);
     } catch {
-      router.push(`/dashboard/student/cbt/${attempt.id}/result`);
+      if (isAdaptive) {
+        setError('Check your connection to finalize your attempt.');
+        setSubmitting(false);
+      } else {
+        router.push(`/dashboard/student/cbt/${attempt.id}/result`);
+      }
     }
-  }, [attempt.id, router]);
+  }, [attempt.id, isAdaptive, router]);
+
+  useEffect(() => {
+    if (!isAdaptive || !isOnline || remainingSeconds > 0) return;
+    const check = () => void handleAutoSubmit();
+    const initial = setTimeout(check, 0);
+    const retry = setInterval(check, 5000);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(retry);
+    };
+  }, [handleAutoSubmit, isAdaptive, isOnline, remainingSeconds]);
 
   // Timer countdown
   useEffect(() => {
@@ -267,7 +305,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
       setRemainingSeconds((prev) => {
         if (prev <= 1) {
           clearInterval(interval);
-          handleAutoSubmit();
+          if (!isAdaptive) void handleAutoSubmit();
           return 0;
         }
         return prev - 1;
@@ -275,7 +313,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [remainingSeconds, handleAutoSubmit]);
+  }, [remainingSeconds, handleAutoSubmit, isAdaptive]);
 
   // Format timer HH:MM:SS
   const formatTime = (secs: number) => {
@@ -288,7 +326,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
 
   const enqueueAnswerAction = useCallback(async (action: QueuedAnswerAction) => {
     await queueReady.current;
-    if (attemptLocked.current || submittingRef.current) return;
+    if (attemptLocked.current || submittingRef.current || committingAdaptive.current) return;
     setAnswers(previous => ({
       ...previous,
       [action.questionId]: {
@@ -307,6 +345,10 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
   const handleSelectOption = useCallback(async (optionId: string, label: OptionLabel) => {
     if (!currentQ) return;
     setError('');
+    if (adaptive) {
+      setAnswers({ [currentQ.id]: { questionId: currentQ.id, selectedOptionId: optionId, selectedLabel: label, isFlagged: false } });
+      return;
+    }
     const isFlagged = Boolean(answers[currentQ.id]?.isFlagged);
     await enqueueAnswerAction({
       questionId: currentQ.id,
@@ -315,7 +357,39 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
       isFlagged,
       timestamp: Date.now(),
     });
-  }, [currentQ, answers, enqueueAnswerAction]);
+  }, [adaptive, currentQ, answers, enqueueAnswerAction]);
+
+  async function commitAdaptiveResponse() {
+    if (!currentQ || committingAdaptive.current || submittingRef.current || !isOnline) return;
+    const selectedOptionId = answers[currentQ.id]?.selectedOptionId;
+    if (!selectedOptionId) return;
+    committingAdaptive.current = true;
+    setSubmitting(true);
+    setError('');
+    try {
+      const response = await fetch(`/api/student/attempts/${attempt.id}/adaptive-answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: currentQ.id, selectedOptionId }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        if (response.status === 409) router.refresh();
+        throw new Error(data.error || 'Could not send your response.');
+      }
+      if (data.attempt.status === 'SUBMITTED') {
+        router.replace(`/dashboard/student/cbt/${attempt.id}/result`);
+        return;
+      }
+      setAdvancedAttempt(data.attempt);
+      setAnswers({});
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Check your connection and retry the response.');
+    } finally {
+      committingAdaptive.current = false;
+      setSubmitting(false);
+    }
+  }
 
   // Clear answer
   const handleClearAnswer = useCallback(async () => {
@@ -348,6 +422,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
 
   // Keyboard navigation & accessibility handler
   useEffect(() => {
+    if (adaptive) return;
     const handleCbtKeyNavigation = (e: KeyboardEvent) => {
       if (
         showSubmitConfirm ||
@@ -408,6 +483,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
     showSubmitConfirm,
     showShortcutsModal,
     currentQ,
+    adaptive,
     questions.length,
     handleClearAnswer,
     handleSelectOption,
@@ -416,7 +492,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
 
   // Manual Submit
   const handleManualSubmit = async () => {
-    if (attemptLocked.current || submittingRef.current) return;
+    if (attemptLocked.current || submittingRef.current || committingAdaptive.current) return;
     submittingRef.current = true;
     setSubmitting(true);
 
@@ -456,15 +532,15 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
 
   // Stats calculation
   const totalQuestions = questions.length;
-  let answeredCount = 0;
+  let answeredCount = adaptive?.answered ?? 0;
   let flaggedCount = 0;
 
   for (const q of questions) {
     const ans = answers[q.id];
-    if (ans?.selectedOptionId) answeredCount += 1;
+    if (!adaptive && ans?.selectedOptionId) answeredCount += 1;
     if (ans?.isFlagged) flaggedCount += 1;
   }
-  const unansweredCount = totalQuestions - answeredCount;
+  const unansweredCount = adaptive ? totalQuestions : totalQuestions - answeredCount;
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 flex flex-col font-sans select-none">
@@ -474,7 +550,8 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
           <div>
             <h1 className="text-base font-bold text-neutral-100">{attempt.examTitle}</h1>
             <p className="text-xs text-neutral-400">
-              Total Marks: {attempt.totalMarks} · Duration: {attempt.durationMinutes} Mins · Negative Marking: -{attempt.negativeMarking}
+              {adaptive ? `Adaptive exam · ${attempt.durationMinutes} min` :
+                `Total Marks: ${attempt.totalMarks} · Duration: ${attempt.durationMinutes} Mins · Negative Marking: -${attempt.negativeMarking}`}
             </p>
           </div>
 
@@ -484,7 +561,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
               {!isOnline ? (
                 <span className="flex items-center gap-1.5 rounded-full bg-rose-950 border border-rose-800 px-3 py-1 text-xs font-semibold text-rose-300">
                   <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
-                  Offline ({pendingQueueCount} queued)
+                  Offline{!adaptive && ` (${pendingQueueCount} queued)`}
                 </span>
               ) : isSyncing || pendingQueueCount > 0 ? (
                 <span className="flex items-center gap-1.5 rounded-full bg-indigo-950 border border-indigo-800 px-3 py-1 text-xs font-semibold text-indigo-300">
@@ -512,14 +589,14 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
             </div>
 
             {/* Keyboard Shortcuts Button */}
-            <button
+            {!adaptive && <button
               type="button"
               onClick={() => setShowShortcutsModal(true)}
               className="hidden lg:flex items-center gap-1 rounded-lg border border-neutral-800 bg-neutral-950 px-2.5 py-1.5 text-xs text-neutral-400 hover:text-neutral-200 hover:border-neutral-700 cursor-pointer transition"
               title="View Keyboard Navigation Shortcuts"
             >
               ⌨ <span className="font-medium">Shortcuts</span>
-            </button>
+            </button>}
 
             {/* Integrity Score Badge */}
             <div className="hidden sm:flex items-center gap-1.5 rounded-lg bg-neutral-950 border border-neutral-800 px-3 py-1.5 text-xs">
@@ -554,9 +631,9 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
         <div className="bg-amber-950/90 border-b border-amber-800 px-6 py-2 text-xs font-semibold text-amber-200 flex items-center justify-between z-10 sticky top-14">
           <div className="flex items-center gap-2">
             <span className="text-base">📡</span>
-            <span>Network disconnected. Your answers are safely stored locally and will sync automatically once reconnected.</span>
+            <span>{adaptive ? 'Reconnect to confirm your response and continue.' : 'Network disconnected. Your answers are safely stored locally and will sync automatically once reconnected.'}</span>
           </div>
-          <span className="text-amber-300 font-mono">{pendingQueueCount} answers queued</span>
+          {!adaptive && <span className="text-amber-300 font-mono">{pendingQueueCount} answers queued</span>}
         </div>
       )}
 
@@ -577,7 +654,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
         </div>
       )}
 
-      {attempt.status === 'IN_PROGRESS' && remainingSeconds > 0 && !submitting && (
+      {attempt.status === 'IN_PROGRESS' && remainingSeconds > 0 && (!submitting || Boolean(adaptive)) && (
         <>
           {webcamIntervalMs && (
             <WebcamObservation key={`webcam-${attempt.id}`} attemptId={attempt.id}
@@ -590,7 +667,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
       {/* Main Content Area */}
       <div className="flex-1 max-w-7xl w-full mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left / Main Question Area (8 cols) */}
-        <main className="lg:col-span-8 flex flex-col justify-between rounded-xl border border-neutral-800 bg-neutral-900 p-6 space-y-6">
+        <main className={`${adaptive ? 'lg:col-span-12' : 'lg:col-span-8'} flex flex-col justify-between rounded-xl border border-neutral-800 bg-neutral-900 p-6 space-y-6`}>
           {error && (
             <div role="alert" className="rounded-lg border border-rose-800 bg-rose-950/40 p-3 text-sm text-rose-200">
               {error}
@@ -601,12 +678,12 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
             <div className="space-y-6 flex-1">
               <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
                 <span className="font-bold text-neutral-200">
-                  Question {currentQ.position} of {totalQuestions}
+                  Question {currentQ.position}{adaptive ? ` · maximum ${adaptive.maxItems}` : ` of ${totalQuestions}`}
                 </span>
                 <div className="flex items-center gap-3">
-                  <span className="rounded bg-neutral-800 px-2.5 py-1 text-xs text-neutral-300">
+                  {!adaptive && <span className="rounded bg-neutral-800 px-2.5 py-1 text-xs text-neutral-300">
                     +{currentQ.marks} Marks
-                  </span>
+                  </span>}
                   {attempt.negativeMarking > 0 && (
                     <span className="rounded bg-neutral-800 px-2.5 py-1 text-xs text-rose-400">
                       -{attempt.negativeMarking} Negative
@@ -634,6 +711,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
                       key={opt.id}
                       type="button"
                       disabled={submitting}
+                      aria-pressed={isSelected}
                       onClick={() => handleSelectOption(opt.id, opt.label)}
                       className={`w-full text-left flex items-center justify-between gap-4 rounded-xl border p-4 transition cursor-pointer ${
                         isSelected
@@ -654,7 +732,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
                         <span className="text-sm font-medium">{opt.text}</span>
                       </div>
                       <span className="text-xs text-neutral-500 font-mono hidden sm:inline">
-                        [{optIdx + 1}]
+                        {!adaptive && `[${optIdx + 1}]`}
                       </span>
                     </button>
                   );
@@ -665,8 +743,18 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
             <p className="text-neutral-400">No question selected.</p>
           )}
 
+          {adaptive && currentQ && (
+            <div className="space-y-2 border-t border-neutral-800 pt-4">
+              <p className="text-sm text-neutral-400">Your response is final once confirmed.</p>
+              <button type="button" className="rounded-lg bg-indigo-600 px-5 py-2 font-medium text-white disabled:opacity-40"
+                disabled={!isOnline || submitting || remainingSeconds <= 0 || !answers[currentQ.id]?.selectedOptionId}
+                onClick={() => void commitAdaptiveResponse()}>
+                Confirm response
+              </button>
+            </div>
+          )}
           {/* Bottom Action Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-800 pt-4">
+          {!adaptive && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-800 pt-4">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -712,11 +800,11 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
                 Next →
               </button>
             </div>
-          </div>
+          </div>}
         </main>
 
         {/* Right / Question Palette Sidebar (4 cols) */}
-        <aside className="lg:col-span-4 rounded-xl border border-neutral-800 bg-neutral-900 p-6 space-y-6">
+        {!adaptive && <aside className="lg:col-span-4 rounded-xl border border-neutral-800 bg-neutral-900 p-6 space-y-6">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-bold uppercase tracking-wider text-neutral-300">
               Question Palette
@@ -789,7 +877,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
               Submit Examination
             </button>
           </div>
-        </aside>
+        </aside>}
       </div>
 
       {/* Pre-Submission Itemized Review Modal */}
@@ -809,8 +897,8 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
 
             <div className="rounded-xl border border-neutral-800 bg-neutral-950 p-4 space-y-2 text-xs">
               <div className="flex justify-between pb-1 border-b border-neutral-800 font-semibold text-neutral-200">
-                <span>Total Exam Questions</span>
-                <span>{totalQuestions}</span>
+                <span>{adaptive ? 'Maximum Items' : 'Total Exam Questions'}</span>
+                <span>{adaptive?.maxItems ?? totalQuestions}</span>
               </div>
               <div className="flex justify-between text-emerald-400 font-medium">
                 <span>✓ Questions Answered:</span>
@@ -820,10 +908,10 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
                 <span>✕ Questions Unanswered:</span>
                 <span>{unansweredCount}</span>
               </div>
-              <div className="flex justify-between text-amber-400 font-medium">
+              {!adaptive && <div className="flex justify-between text-amber-400 font-medium">
                 <span>★ Marked for Review:</span>
                 <span>{flaggedCount}</span>
-              </div>
+              </div>}
               {pendingQueueCount > 0 && (
                 <div className="flex justify-between text-indigo-400 font-medium pt-1 border-t border-neutral-800">
                   <span>↻ Pending Cloud Sync:</span>
@@ -832,7 +920,7 @@ export function CbtExamPlayer({ initialAttempt, webcamIntervalMs, webcamEvidence
               )}
             </div>
 
-            {unansweredCount > 0 && (
+            {!adaptive && unansweredCount > 0 && (
               <div className="rounded-lg border border-amber-900/50 bg-amber-950/30 p-2.5 text-xs text-amber-200 flex items-center gap-2">
                 <span>⚠️</span>
                 <span>You have <strong>{unansweredCount}</strong> unanswered question(s). Unanswered questions yield zero marks.</span>

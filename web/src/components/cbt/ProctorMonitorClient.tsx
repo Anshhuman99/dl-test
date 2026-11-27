@@ -456,7 +456,7 @@ export function ProctorMonitorClient({ examId, initialData, liveEventsEnabled, c
                     {/* Progress */}
                     <td className="px-4 py-3.5">
                       <div className="text-xs font-medium text-neutral-200">
-                        {candidate.answeredCount} / {candidate.totalQuestions} Qs
+                        {candidate.answeredCount} / {candidate.totalQuestions} {candidate.adaptive ? 'max items' : 'Qs'}
                       </div>
                       <div className="mt-1 h-1.5 w-24 rounded-full bg-neutral-800 overflow-hidden">
                         <div

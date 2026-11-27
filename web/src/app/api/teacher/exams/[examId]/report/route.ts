@@ -1,3 +1,5 @@
+import { getAdaptiveExamReport } from '@/lib/adaptive-reporting';
+import { getDatabasePool } from '@/lib/db';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { getInstitutionalBatchReport } from '@/lib/reporting-service';
@@ -15,6 +17,8 @@ export async function GET(
   const { examId } = await props.params;
 
   try {
+    const adaptive = await getAdaptiveExamReport(getDatabasePool(), examId, auth.user.institutionId);
+    if (adaptive) return NextResponse.json({ report: { mode: 'ADAPTIVE', ...adaptive } });
     const report = await getInstitutionalBatchReport(
       auth.user.institutionId,
       examId

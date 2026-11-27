@@ -1,0 +1,3 @@
+ALTER TABLE exams ADD COLUMN IF NOT EXISTS adaptive_settings JSONB;
+ALTER TABLE exams ADD COLUMN IF NOT EXISTS adaptive_pool JSONB;
+ALTER TABLE exam_attempts ADD COLUMN IF NOT EXISTS adaptive_state JSONB;

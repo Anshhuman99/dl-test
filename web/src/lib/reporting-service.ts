@@ -1,3 +1,4 @@
+import { adaptiveResultsCsv, getAdaptiveExamReport } from './adaptive-reporting';
 import { Pool } from 'pg';
 import { getDatabasePool } from './db';
 import { ServiceError } from './cbt-service';
@@ -298,6 +299,9 @@ export async function exportDetailedSubmissionsCSV(
   poolOverride?: Pool
 ): Promise<string> {
   const pool = poolOverride || getDatabasePool();
+
+  const adaptive = await getAdaptiveExamReport(pool, examId, institutionId);
+  if (adaptive) return adaptiveResultsCsv(adaptive, filters);
 
   const examRes = await pool.query(
     `SELECT title, total_marks, grading_scale FROM exams WHERE id = $1 AND institution_id = $2`,

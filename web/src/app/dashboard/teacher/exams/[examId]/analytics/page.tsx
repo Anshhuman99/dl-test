@@ -1,3 +1,6 @@
+import { AdaptiveAnalyticsView } from '@/components/exams/AdaptiveAnalyticsView';
+import { getAdaptiveExamReport } from '@/lib/adaptive-reporting';
+import { getDatabasePool } from '@/lib/db';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { requireServerRole } from '@/lib/auth-server';
@@ -10,6 +13,14 @@ export default async function TeacherExamAnalyticsPage(props: {
 }) {
   const auth = await requireServerRole(['TEACHER', 'ADMIN']);
   const { examId } = await props.params;
+
+  const adaptive = await getAdaptiveExamReport(getDatabasePool(), examId, auth.user.institutionId);
+  if (adaptive) return (
+    <div className="min-h-screen bg-neutral-950 text-neutral-100">
+      <DashboardHeader user={auth.user} institution={auth.institution} />
+      <AdaptiveAnalyticsView examId={examId} report={adaptive} />
+    </div>
+  );
 
   let analytics;
   try {
@@ -185,6 +196,15 @@ export default async function TeacherExamAnalyticsPage(props: {
           </section>
         </div>
 
+        {analytics.reliability && (
+          <section className="rounded-xl border border-neutral-800 bg-neutral-900 p-4">
+            <h2 className="font-semibold">Internal consistency (KR-20)</h2>
+            <p className="text-sm text-neutral-300">
+              {analytics.reliability.value === null ? 'Insufficient data' : analytics.reliability.value.toFixed(2)}
+              {' · '}{analytics.reliability.sampleSize} submitted candidates
+            </p>
+          </section>
+        )}
         {/* Question-Level Item Analysis (Psychometrics) */}
         <section className="rounded-xl border border-neutral-800 bg-neutral-900 p-6 space-y-4">
           <div>

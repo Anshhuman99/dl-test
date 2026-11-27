@@ -1,3 +1,6 @@
+import type { AdaptiveSettings } from './adaptive-engine';
+import type { AdaptiveResult } from './adaptive-service';
+
 export type ExamStatus = 'DRAFT' | 'PUBLISHED';
 export type AttemptStatus = 'IN_PROGRESS' | 'SUBMITTED' | 'EXPIRED';
 export type Difficulty = 'EASY' | 'MEDIUM' | 'HARD';
@@ -47,6 +50,7 @@ export interface ExamInput {
 }
 
 export interface ExamSummary {
+  adaptive?: boolean;
   id: string;
   institutionId: string;
   createdBy: string;
@@ -65,11 +69,13 @@ export interface ExamSummary {
 }
 
 export interface ExamDetail extends ExamSummary {
+  adaptiveSettings?: AdaptiveSettings | null;
   questions: QuestionDetail[];
 }
 
 // Phase 04: CBT Types
 export interface StudentExamSummary {
+  adaptive?: boolean;
   id: string;
   title: string;
   instructions: string;
@@ -109,6 +115,7 @@ export interface StudentSavedAnswer {
 }
 
 export interface AttemptDetail {
+  adaptive?: { answered: number; maxItems: number };
   id: string;
   examId: string;
   examTitle: string;
@@ -140,9 +147,10 @@ export interface EvaluationResult {
   examId: string;
   examTitle: string;
   status: AttemptStatus;
-  score: number;
-  totalMarks: number;
-  percentage: number;
+  score: number | null;
+  totalMarks: number | null;
+  percentage: number | null;
+  adaptive?: AdaptiveResult;
   correctCount: number;
   incorrectCount: number;
   unansweredCount: number;
@@ -150,6 +158,7 @@ export interface EvaluationResult {
 }
 
 export interface TeacherSubmissionSummary {
+  adaptive?: AdaptiveResult;
   attemptId: string;
   studentId: string;
   studentName: string;
@@ -209,6 +218,7 @@ export interface SubjectPerformance {
 }
 
 export interface ExamAnalyticsSummary {
+  reliability?: { method: 'KR-20'; sampleSize: number; value: number | null };
   examId: string;
   examTitle: string;
   totalMarks: number;
@@ -231,6 +241,7 @@ export interface ExamAnalyticsSummary {
 }
 
 export interface StudentExamHistoryItem {
+  adaptive?: AdaptiveResult;
   attemptId: string;
   examId: string;
   examTitle: string;
@@ -379,6 +390,7 @@ export interface ExamAllocationItem {
 }
 
 export interface LiveProctorCandidate {
+  adaptive?: boolean;
   attemptId: string | null;
   studentId: string;
   studentName: string;

@@ -12,7 +12,7 @@ It is NOT a government-scale examination platform and NOT a custom operating sys
 
 v0.1–v0.4 proved that DI Test can run a real computer-based examination from candidate assignment through submission, evaluation and reporting. **v0.1–v0.4 are complete. Do not rewrite, rename or restructure them.**
 
-**Current work: v0.6 — Scale & High Availability** (see `ROADMAP.md` and `v0.6/operations.md`).
+**Current work: v0.8 — Advanced Assessment Engine** (see `ROADMAP.md` and `v0.8/spec.md`).
 
 ---
 
@@ -38,7 +38,7 @@ Use project documents in this priority order:
 
 1. `PRD.md` — product requirements and scope.
 2. `ROADMAP.md` — phase order and project milestones.
-3. Phase specifications for the active phase (for v0.6: `v0.6/operations.md` and `v0.6/validation.md`).
+3. Phase specifications for the active phase.
 4. `AGENT.md` — permanent engineering rules (this file).
 
 When these documents conflict:
@@ -59,7 +59,7 @@ The project is developed one phase at a time. The active phase is identified by 
 The agent MUST:
 
 - Implement only the active phase.
-- Avoid implementing future phases or versions (v0.7+).
+- Avoid implementing future versions outside the active scope.
 - Avoid speculative features.
 - Avoid unrelated refactoring unless required for the active phase.
 - Run the active phase's tests.

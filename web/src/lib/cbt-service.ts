@@ -26,12 +26,15 @@ import { validateExamInput, validateQuestionInput, validatePublish } from './exa
 import { validateExamLanIp } from './pilot-service';
 import { isValidUuid } from './validation';
 
-export class ServiceError extends Error {
-  constructor(message: string, public status: number = 400) {
-    super(message);
-    this.name = 'ServiceError';
-  }
-}
+import { ServiceError } from './service-error';
+import { adaptiveResultsCsv, getAdaptiveExamReport, internalConsistency } from './adaptive-reporting';
+import {
+  beginAdaptiveAttempt, buildAdaptivePool, currentAdaptiveQuestion, finalizeAdaptiveAttempt,
+  type AdaptivePool, type AdaptiveState,
+} from './adaptive-service';
+import type { AdaptiveSettings } from './adaptive-engine';
+
+export { ServiceError };
 
 export function handleApiError(err: unknown, defaultStatus: number = 500) {
   const status = err instanceof ServiceError ? err.status : defaultStatus;
@@ -53,6 +56,7 @@ interface ExamRow {
   ends_at: Date | string | null;
   status: 'DRAFT' | 'PUBLISHED';
   question_count?: string | number;
+  adaptive_settings?: AdaptiveSettings | null;
   created_at: Date | string;
   updated_at: Date | string;
   published_at: Date | string | null;
@@ -71,7 +75,8 @@ function mapExamRow(row: ExamRow): ExamSummary {
     startsAt: row.starts_at ? new Date(row.starts_at).toISOString() : null,
     endsAt: row.ends_at ? new Date(row.ends_at).toISOString() : null,
     status: row.status,
-    questionCount: Number(row.question_count || 0),
+    questionCount: row.adaptive_settings?.items.length ?? Number(row.question_count || 0),
+    ...(row.adaptive_settings && { adaptive: true }),
     createdAt: new Date(row.created_at).toISOString(),
     updatedAt: new Date(row.updated_at).toISOString(),
     publishedAt: row.published_at ? new Date(row.published_at).toISOString() : null,
@@ -172,7 +177,7 @@ export async function getExamById(examId: string, institutionId: string): Promis
 
   return {
     ...examSummary,
-    questionCount: questions.length,
+    adaptiveSettings: examRes.rows[0].adaptive_settings ?? null,
     questions,
   };
 }
@@ -574,17 +579,16 @@ export async function publishExam(examId: string, institutionId: string): Promis
   }
 
   const pool = getDatabasePool();
-  await pool.query(
-    `
-    UPDATE exams
-    SET 
-      status = 'PUBLISHED',
-      published_at = NOW(),
-      updated_at = NOW()
-    WHERE id = $1 AND institution_id = $2
-  `,
-    [examId, institutionId]
+  const adaptivePool = exam.adaptiveSettings
+    ? await buildAdaptivePool(exam.adaptiveSettings, institutionId, pool)
+    : null;
+  const result = await pool.query(
+    `UPDATE exams SET status = 'PUBLISHED', published_at = NOW(), updated_at = NOW(), adaptive_pool = $3
+     WHERE id = $1 AND institution_id = $2 AND status = 'DRAFT'
+       AND adaptive_settings IS NOT DISTINCT FROM $4::jsonb AND date_trunc('milliseconds', updated_at) = $5::timestamptz`,
+    [examId, institutionId, adaptivePool, exam.adaptiveSettings ?? null, exam.updatedAt],
   );
+  if (!result.rowCount) throw new ServiceError('The draft changed. Refresh before publishing.', 409);
 
   return (await getExamById(examId, institutionId))!;
 }
@@ -606,7 +610,7 @@ export async function listStudentAvailableExams(
       e.title,
       e.instructions,
       e.duration_minutes,
-      e.total_marks,
+      e.total_marks, e.adaptive_pool IS NOT NULL AS adaptive,
       e.negative_marking,
       e.starts_at,
       e.ends_at,
@@ -646,6 +650,7 @@ export async function listStudentAvailableExams(
       instructions: row.instructions || '',
       durationMinutes: Number(row.duration_minutes),
       totalMarks: Number(row.total_marks),
+      ...(row.adaptive && { adaptive: true }),
       negativeMarking: Number(row.negative_marking),
       startsAt,
       endsAt,
@@ -670,6 +675,7 @@ export async function getStudentExamOverview(
   startsAt: string;
   endsAt: string;
   questionCount: number;
+  adaptive?: boolean;
 } | null> {
   const pool = getDatabasePool();
   const res = await pool.query(
@@ -679,11 +685,11 @@ export async function getStudentExamOverview(
       e.title,
       e.instructions,
       e.duration_minutes,
-      e.total_marks,
+      e.total_marks, e.adaptive_pool IS NOT NULL AS adaptive,
       e.negative_marking,
       e.starts_at,
       e.ends_at,
-      COUNT(q.id) AS question_count
+      COALESCE((e.adaptive_pool->>'maxItems')::integer, COUNT(q.id)) AS question_count
     FROM exams e
     LEFT JOIN questions q ON q.exam_id = e.id AND q.institution_id = e.institution_id
     WHERE e.id = $1 AND e.institution_id = $2 AND e.status = 'PUBLISHED'
@@ -703,6 +709,7 @@ export async function getStudentExamOverview(
     instructions: row.instructions || '',
     durationMinutes: Number(row.duration_minutes),
     totalMarks: Number(row.total_marks),
+    ...(row.adaptive && { adaptive: true }),
     negativeMarking: Number(row.negative_marking),
     startsAt: row.starts_at ? new Date(row.starts_at).toISOString() : '',
     endsAt: row.ends_at ? new Date(row.ends_at).toISOString() : '',
@@ -832,14 +839,19 @@ export async function startOrResumeAttempt(
     const insertAttempt = await pool.query(
       `
       INSERT INTO exam_attempts (
-        institution_id, exam_id, student_id, status, started_at, expires_at, total_marks, client_ip, workstation_id
-      ) VALUES ($1, $2, $3, 'IN_PROGRESS', $4, $5, $6, $7, $8)
+        institution_id, exam_id, student_id, status, started_at, expires_at, total_marks, client_ip, workstation_id, adaptive_state
+      ) VALUES ($1, $2, $3, 'IN_PROGRESS', $4, $5, $6, $7, $8, $9)
+      ON CONFLICT (exam_id, student_id) DO NOTHING
       RETURNING id
     `,
-      [institutionId, examId, studentId, now.toISOString(), finalExpiry.toISOString(), exam.total_marks, clientIp || null, workstationId]
+      [institutionId, examId, studentId, now.toISOString(), finalExpiry.toISOString(), exam.adaptive_pool ? null : exam.total_marks, clientIp || null, workstationId,
+        exam.adaptive_pool ? beginAdaptiveAttempt(exam.adaptive_pool) : null]
     );
 
-    attemptId = insertAttempt.rows[0].id;
+    attemptId = insertAttempt.rows[0]?.id ?? (await pool.query(
+      'SELECT id FROM exam_attempts WHERE exam_id = $1 AND institution_id = $2 AND student_id = $3',
+      [examId, institutionId, studentId],
+    )).rows[0].id;
   }
 
   return await getAttemptState(attemptId, institutionId, studentId);
@@ -860,7 +872,7 @@ export async function getAttemptState(
       e.instructions AS exam_instructions,
       e.duration_minutes AS exam_duration,
       e.total_marks AS exam_total_marks,
-      e.negative_marking AS exam_negative_marking
+      e.negative_marking AS exam_negative_marking, e.adaptive_pool
     FROM exam_attempts ea
     JOIN exams e ON e.id = ea.exam_id
     WHERE ea.id = $1 AND ea.institution_id = $2 AND ea.student_id = $3
@@ -884,9 +896,35 @@ export async function getAttemptState(
     attempt.status = reloaded.rows[0].status;
     attempt.submitted_at = reloaded.rows[0].submitted_at;
     attempt.score = reloaded.rows[0].score;
+    attempt.adaptive_state = reloaded.rows[0].adaptive_state;
   }
 
-  const remainingSeconds = Math.max(0, Math.floor((expiresAtMs - Date.now()) / 1000));
+  const secondsUntilExpiry = (expiresAtMs - Date.now()) / 1000;
+  const remainingSeconds = Math.max(0, attempt.adaptive_state ? Math.ceil(secondsUntilExpiry) : Math.floor(secondsUntilExpiry));
+
+  if (attempt.adaptive_state) {
+    const active = attempt.status === 'IN_PROGRESS' && !attempt.is_disqualified;
+    const state: AdaptiveState = attempt.adaptive_state;
+    const pool: AdaptivePool = attempt.adaptive_pool;
+    return {
+      id: attempt.id,
+      examId: attempt.exam_id,
+      examTitle: attempt.exam_title,
+      instructions: attempt.exam_instructions,
+      durationMinutes: Number(attempt.exam_duration),
+      totalMarks: 0,
+      negativeMarking: 0,
+      status: attempt.status,
+      startedAt: new Date(attempt.started_at).toISOString(),
+      expiresAt: new Date(attempt.expires_at).toISOString(),
+      isDisqualified: Boolean(attempt.is_disqualified),
+      submittedAt: attempt.submitted_at ? new Date(attempt.submitted_at).toISOString() : null,
+      remainingSeconds: active ? remainingSeconds : 0,
+      questions: active ? currentAdaptiveQuestion(pool, state) : [],
+      answers: {},
+      adaptive: { answered: state.responses.length, maxItems: pool.maxItems },
+    };
+  }
 
   // Fetch exam questions
   const qRes = await pool.query(
@@ -995,7 +1033,7 @@ export async function saveStudentAnswer(
     `WITH locked_attempt AS (
        SELECT id, institution_id, exam_id, status, is_disqualified, expires_at
        FROM exam_attempts
-       WHERE id = $1 AND institution_id = $2 AND student_id = $3
+       WHERE id = $1 AND institution_id = $2 AND student_id = $3 AND adaptive_state IS NULL
        FOR SHARE
      ), attempt AS MATERIALIZED (
        SELECT *, expires_at <= clock_timestamp() AS expired FROM locked_attempt
@@ -1054,7 +1092,7 @@ export async function submitExamAttempt(
 
     // 1. Lock attempt row
     let lockQuery = `
-      SELECT ea.*, e.title AS exam_title, e.total_marks AS exam_total_marks, e.negative_marking
+      SELECT ea.*, e.title AS exam_title, e.total_marks AS exam_total_marks, e.negative_marking, e.adaptive_pool
       FROM exam_attempts ea
       JOIN exams e ON e.id = ea.exam_id
       WHERE ea.id = $1 AND ea.institution_id = $2
@@ -1064,7 +1102,7 @@ export async function submitExamAttempt(
 
     if (studentId) {
       lockQuery = `
-        SELECT ea.*, e.title AS exam_title, e.total_marks AS exam_total_marks, e.negative_marking
+        SELECT ea.*, e.title AS exam_title, e.total_marks AS exam_total_marks, e.negative_marking, e.adaptive_pool
         FROM exam_attempts ea
         JOIN exams e ON e.id = ea.exam_id
         WHERE ea.id = $1 AND ea.institution_id = $2 AND ea.student_id = $3
@@ -1079,6 +1117,18 @@ export async function submitExamAttempt(
     }
 
     const attempt = lockRes.rows[0];
+
+    if (attempt.adaptive_state) {
+      let result = attempt;
+      if (attempt.status !== 'SUBMITTED') {
+        const { rows: [{ expired }] } = await client.query(
+          'SELECT $1::timestamptz <= clock_timestamp() AS expired', [attempt.expires_at],
+        );
+        result = await finalizeAdaptiveAttempt(client, attemptId, attempt.adaptive_state, expired ? 'expiry' : 'submitted');
+      }
+      await client.query('COMMIT');
+      return adaptiveEvaluation(result, attempt.exam_title, attempt.adaptive_pool.scale);
+    }
 
     // If already submitted, return idempotent result
     if (attempt.status === 'SUBMITTED') {
@@ -1182,6 +1232,21 @@ export async function submitExamAttempt(
   }
 }
 
+function adaptiveEvaluation(
+  row: { id: string; exam_id: string; submitted_at: Date; correct_count: number; incorrect_count: number;
+    unanswered_count: number; adaptive_state: AdaptiveState; is_disqualified: boolean },
+  title: string,
+  scale: string,
+): EvaluationResult {
+  return {
+    attemptId: row.id, examId: row.exam_id, examTitle: title, status: 'SUBMITTED',
+    score: null, totalMarks: null, percentage: null,
+    correctCount: row.correct_count, incorrectCount: row.incorrect_count, unansweredCount: row.unanswered_count,
+    submittedAt: new Date(row.submitted_at).toISOString(),
+    adaptive: { scale, estimate: row.is_disqualified ? null : row.adaptive_state.estimate, stopReason: row.adaptive_state.stopReason },
+  };
+}
+
 export async function getAttemptResult(
   attemptId: string,
   institutionId: string,
@@ -1193,7 +1258,7 @@ export async function getAttemptResult(
     `
     SELECT 
       ea.*,
-      e.title AS exam_title
+      e.title AS exam_title, e.adaptive_pool
     FROM exam_attempts ea
     JOIN exams e ON e.id = ea.exam_id
     WHERE ea.id = $1 AND ea.institution_id = $2 AND ea.student_id = $3
@@ -1210,6 +1275,8 @@ export async function getAttemptResult(
   if (attempt.status !== 'SUBMITTED') {
     throw new ServiceError('This examination attempt has not been submitted yet.', 400);
   }
+
+  if (attempt.adaptive_state) return adaptiveEvaluation(attempt, attempt.exam_title, attempt.adaptive_pool.scale);
 
   const score = Number(attempt.score);
   const totalMarks = Number(attempt.total_marks);
@@ -1233,11 +1300,11 @@ export async function getAttemptResult(
 export async function listExamSubmissions(
   examId: string,
   institutionId: string
-): Promise<{ examTitle: string; totalMarks: number; submissions: TeacherSubmissionSummary[] }> {
+): Promise<{ examTitle: string; totalMarks: number; submissions: TeacherSubmissionSummary[]; adaptiveScale?: string }> {
   const pool = getDatabasePool();
 
   const examRes = await pool.query(
-    `SELECT title, total_marks FROM exams WHERE id = $1 AND institution_id = $2`,
+    `SELECT title, total_marks, adaptive_pool->>'scale' AS adaptive_scale FROM exams WHERE id = $1 AND institution_id = $2`,
     [examId, institutionId]
   );
 
@@ -1261,7 +1328,7 @@ export async function listExamSubmissions(
       ea.total_marks,
       ea.correct_count,
       ea.incorrect_count,
-      ea.unanswered_count
+      ea.unanswered_count, ea.adaptive_state, ea.is_disqualified
     FROM exam_attempts ea
     JOIN users u ON u.id = ea.student_id
     WHERE ea.exam_id = $1 AND ea.institution_id = $2
@@ -1283,12 +1350,18 @@ export async function listExamSubmissions(
     correctCount: Number(row.correct_count),
     incorrectCount: Number(row.incorrect_count),
     unansweredCount: Number(row.unanswered_count),
+    ...(row.adaptive_state && { adaptive: {
+      scale: exam.adaptive_scale,
+      estimate: row.status === 'SUBMITTED' && !row.is_disqualified ? row.adaptive_state.estimate : null,
+      stopReason: row.adaptive_state.stopReason,
+    } }),
   }));
 
   return {
     examTitle: exam.title,
     totalMarks: Number(exam.total_marks),
     submissions,
+    ...(exam.adaptive_scale && { adaptiveScale: exam.adaptive_scale }),
   };
 }
 
@@ -1304,7 +1377,7 @@ export async function getExamAnalytics(
 
   // 1. Fetch Exam
   const examRes = await pool.query(
-    `SELECT id, title, total_marks, negative_marking, pass_percentage FROM exams WHERE id = $1 AND institution_id = $2`,
+    `SELECT id, title, total_marks, negative_marking, pass_percentage, adaptive_pool IS NOT NULL AS adaptive FROM exams WHERE id = $1 AND institution_id = $2`,
     [examId, institutionId]
   );
 
@@ -1313,6 +1386,7 @@ export async function getExamAnalytics(
   }
 
   const exam = examRes.rows[0];
+  if (exam.adaptive) throw new ServiceError('Use the adaptive analytics report for this exam.', 400);
   const totalMarks = Number(exam.total_marks);
   const passPct = exam.pass_percentage !== null ? Number(exam.pass_percentage) : 40.0;
   const passThreshold = (passPct / 100) * totalMarks;
@@ -1322,7 +1396,7 @@ export async function getExamAnalytics(
     `
     SELECT 
       id, student_id, status, score, started_at, submitted_at,
-      correct_count, incorrect_count, unanswered_count
+      correct_count, incorrect_count, unanswered_count, is_disqualified
     FROM exam_attempts
     WHERE exam_id = $1 AND institution_id = $2
     ORDER BY score DESC NULLS LAST
@@ -1412,6 +1486,8 @@ export async function getExamAnalytics(
   );
 
   const questionItemAnalysis: QuestionItemAnalysis[] = [];
+  const reliabilityTotals = new Map(submittedAttempts.filter(a => !a.is_disqualified).map(a => [a.id, 0]));
+  const reliabilityProportions: number[] = [];
   const subjectMap = new Map<string, { count: number; totalMarks: number; totalAttempts: number; correctCount: number }>();
 
   if (questionsRes.rows.length > 0 && submittedAttempts.length > 0) {
@@ -1450,6 +1526,7 @@ export async function getExamAnalytics(
       const optDist = { A: 0, B: 0, C: 0, D: 0, unselected: 0 };
       let upperCorrect = 0;
       let lowerCorrect = 0;
+      let reliabilityCorrect = 0;
 
       const answeredAttemptIds = new Set<string>();
 
@@ -1465,6 +1542,11 @@ export async function getExamAnalytics(
         const isCorrect = ans.selected_label === q.correct_label;
         if (isCorrect) {
           correctCount++;
+          const candidateTotal = reliabilityTotals.get(ans.attempt_id);
+          if (candidateTotal !== undefined) {
+            reliabilityCorrect++;
+            reliabilityTotals.set(ans.attempt_id, candidateTotal + 1);
+          }
           if (upperAttempts.has(ans.attempt_id)) upperCorrect++;
           if (lowerAttempts.has(ans.attempt_id)) lowerCorrect++;
         } else if (ans.selected_label) {
@@ -1479,6 +1561,7 @@ export async function getExamAnalytics(
       unansweredCount += missingCount;
       optDist.unselected += missingCount;
 
+      if (reliabilityTotals.size) reliabilityProportions.push(reliabilityCorrect / reliabilityTotals.size);
       const totalSub = submittedAttempts.length;
       const difficultyIndex = totalSub > 0 ? Math.round((correctCount / totalSub) * 100) / 100 : 0;
 
@@ -1573,6 +1656,11 @@ export async function getExamAnalytics(
     scoreDistribution,
     questionItemAnalysis,
     subjectPerformance,
+    reliability: {
+      method: 'KR-20',
+      sampleSize: reliabilityTotals.size,
+      value: internalConsistency(questionsRes.rows.length, reliabilityProportions, [...reliabilityTotals.values()]),
+    },
   };
 }
 
@@ -1581,6 +1669,9 @@ export async function exportExamResultsCsv(
   institutionId: string
 ): Promise<string> {
   const pool = getDatabasePool();
+
+  const adaptive = await getAdaptiveExamReport(pool, examId, institutionId);
+  if (adaptive) return adaptiveResultsCsv(adaptive);
 
   const examRes = await pool.query(
     `SELECT title, total_marks FROM exams WHERE id = $1 AND institution_id = $2`,
@@ -1688,7 +1779,7 @@ export async function listStudentResults(
       ea.started_at,
       ea.submitted_at,
       ea.score,
-      ea.total_marks,
+      ea.total_marks, ea.is_disqualified, ea.adaptive_state, e.adaptive_pool->>'scale' AS adaptive_scale,
       e.pass_percentage,
       (
         SELECT COUNT(*) + 1 
@@ -1714,6 +1805,7 @@ export async function listStudentResults(
   );
 
   return res.rows.map((row) => {
+    const state: AdaptiveState | null = row.adaptive_state;
     const score = row.score !== null ? Number(row.score) : null;
     const totalMarks = Number(row.total_marks);
     const passPercentage = row.pass_percentage !== null ? Number(row.pass_percentage) : 40.0;
@@ -1730,9 +1822,14 @@ export async function listStudentResults(
       score,
       totalMarks,
       percentage,
-      rank: row.status === 'SUBMITTED' ? Number(row.rank) : null,
+      rank: !state && row.status === 'SUBMITTED' ? Number(row.rank) : null,
       totalCandidates: Number(row.total_candidates),
       passed,
+      ...(state && { adaptive: {
+        scale: row.adaptive_scale,
+        estimate: row.status === 'SUBMITTED' && !row.is_disqualified ? state.estimate : null,
+        stopReason: state.stopReason,
+      } }),
     };
   });
 }
@@ -1747,7 +1844,7 @@ export async function getStudentAttemptReview(
   const attemptRes = await pool.query(
     `
     SELECT 
-      ea.id, ea.exam_id, ea.status, ea.submitted_at, ea.score, ea.total_marks,
+      ea.id, ea.exam_id, ea.status, ea.submitted_at, ea.score, ea.total_marks, ea.adaptive_state,
       e.title AS exam_title, e.negative_marking
     FROM exam_attempts ea
     JOIN exams e ON e.id = ea.exam_id
@@ -1765,6 +1862,8 @@ export async function getStudentAttemptReview(
   if (attempt.status !== 'SUBMITTED' && attempt.status !== 'EXPIRED') {
     throw new ServiceError('Review is only available after examination submission.', 400);
   }
+
+  if (attempt.adaptive_state) throw new ServiceError('Question review is unavailable for adaptive exams.', 404);
 
   const score = Number(attempt.score || 0);
   const totalMarks = Number(attempt.total_marks || 0);

@@ -15,6 +15,7 @@ import {
   primaryClass,
 } from './AuthoringControls';
 import { ExamConfigurationForm } from './ExamConfigurationForm';
+import { AdaptiveExamForm } from './AdaptiveExamForm';
 import { QuestionForm } from './QuestionForm';
 
 export function ExamEditor({ initialExam }: { initialExam: ExamDetail }) {
@@ -220,6 +221,8 @@ export function ExamEditor({ initialExam }: { initialExam: ExamDetail }) {
         </div>
       )}
 
+      <AdaptiveExamForm exam={exam} busy={busy} onChange={setExam} />
+
       {/* Configuration Section */}
       <section className="rounded-xl border border-neutral-800 bg-neutral-900 p-6 space-y-4">
         <h2 className="text-lg font-semibold text-neutral-100">Examination Configuration</h2>
@@ -275,7 +278,7 @@ export function ExamEditor({ initialExam }: { initialExam: ExamDetail }) {
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-lg font-semibold text-neutral-100">
-              Questions ({exam.questions.length})
+              {exam.adaptiveSettings ? 'Fixed exam questions' : 'Questions'} ({exam.questions.length})
             </h2>
             <p className="text-xs text-neutral-400">
               Configured Total Marks: {exam.totalMarks} · Current Questions Marks Sum:{' '}
@@ -420,12 +423,15 @@ export function ExamEditor({ initialExam }: { initialExam: ExamDetail }) {
           onConfirm={handlePublish}
         >
           <p>
-            Publishing locks all questions, options, marks, and configuration.
+            {exam.adaptiveSettings
+              ? 'Publishing locks the calibrated item pool, answer keys, and adaptive settings.'
+              : 'Publishing locks all questions, options, marks, and configuration.'}{' '}
             Students in your institution will be able to take the exam within the scheduled window.
           </p>
           <p className="mt-2 text-xs text-neutral-400">
-            Note: Sum of question marks must equal exam total marks ({exam.totalMarks}), instructions
-            must be provided, and scheduled dates must be valid.
+            {exam.adaptiveSettings
+              ? 'Check the calibration scale, instructions, and exam schedule before publishing.'
+              : `Sum of question marks must equal exam total marks (${exam.totalMarks}). Instructions and a valid schedule are required.`}
           </p>
         </Confirmation>
       )}

@@ -69,7 +69,7 @@ export function StudentExamsList({ initialExams }: { initialExams: StudentExamSu
                     <span className="font-semibold text-neutral-100">{exam.title}</span>
                     {isSubmitted && (
                       <span className="rounded-full px-2.5 py-0.5 text-xs font-semibold bg-emerald-950 text-emerald-300 border border-emerald-800">
-                        Completed · Score: {exam.score} / {exam.totalMarks}
+                        {exam.adaptive ? 'Completed · Adaptive exam' : `Completed · Score: ${exam.score} / ${exam.totalMarks}`}
                       </span>
                     )}
                     {isInProgress && (
@@ -93,7 +93,7 @@ export function StudentExamsList({ initialExams }: { initialExams: StudentExamSu
                   </div>
 
                   <p className="text-xs text-neutral-400">
-                    Duration: {exam.durationMinutes} Mins · Total Marks: {exam.totalMarks} · Negative Marking: -{exam.negativeMarking}
+                    Duration: {exam.durationMinutes} Mins · {exam.adaptive ? 'Adaptive exam' : `Total Marks: ${exam.totalMarks} · Negative Marking: -${exam.negativeMarking}`}
                   </p>
 
                   {exam.startsAt && exam.endsAt && (

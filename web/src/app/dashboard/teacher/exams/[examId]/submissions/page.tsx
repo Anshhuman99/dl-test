@@ -18,7 +18,7 @@ export default async function TeacherExamSubmissionsPage(props: {
     notFound();
   }
 
-  const { examTitle, totalMarks, submissions } = data;
+  const { examTitle, totalMarks, submissions, adaptiveScale } = data;
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100">
@@ -35,7 +35,7 @@ export default async function TeacherExamSubmissionsPage(props: {
             <div>
               <h1 className="text-2xl font-bold">{examTitle} — Candidate Submissions</h1>
               <p className="text-sm text-neutral-400">
-                Evaluation results and submission logs. Total Exam Marks: {totalMarks}
+                {adaptiveScale ? `Adaptive exam · ${adaptiveScale}` : `Evaluation results and submission logs. Total Exam Marks: ${totalMarks}`}
               </p>
             </div>
             <div className="flex items-center gap-3">
@@ -76,8 +76,8 @@ export default async function TeacherExamSubmissionsPage(props: {
                 <tr>
                   <th className="px-5 py-3">Student</th>
                   <th className="px-5 py-3">Status</th>
-                  <th className="px-5 py-3">Score / Total</th>
-                  <th className="px-5 py-3">Percentage</th>
+                  <th className="px-5 py-3">{adaptiveScale ? 'Ability' : 'Score / Total'}</th>
+                  <th className="px-5 py-3">{adaptiveScale ? 'Posterior SD' : 'Percentage'}</th>
                   <th className="px-5 py-3">Correct</th>
                   <th className="px-5 py-3">Incorrect</th>
                   <th className="px-5 py-3">Unanswered</th>
@@ -109,10 +109,10 @@ export default async function TeacherExamSubmissionsPage(props: {
                         </span>
                       </td>
                       <td className="px-5 py-4 font-semibold text-neutral-200">
-                        {sub.score !== null ? `${sub.score} / ${sub.totalMarks}` : '—'}
+                        {adaptiveScale ? sub.adaptive?.estimate?.theta.toFixed(2) ?? '—' : sub.score !== null ? `${sub.score} / ${sub.totalMarks}` : '—'}
                       </td>
                       <td className="px-5 py-4">
-                        {percentage !== null ? (
+                        {adaptiveScale ? sub.adaptive?.estimate?.standardError.toFixed(2) ?? '—' : percentage !== null ? (
                           <span
                             className={`font-semibold ${
                               percentage >= 50 ? 'text-emerald-400' : 'text-rose-400'

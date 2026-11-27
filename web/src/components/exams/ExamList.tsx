@@ -104,7 +104,8 @@ export function ExamList({ initialExams }: { initialExams: ExamSummary[] }) {
                   </span>
                 </div>
                 <p className="text-xs text-neutral-400">
-                  {exam.questionCount} Questions · {exam.durationMinutes} Mins · {exam.totalMarks} Total Marks · -{exam.negativeMarking} Negative Marking
+                  {exam.adaptive ? `${exam.questionCount} calibrated items · ${exam.durationMinutes} min` :
+                    `${exam.questionCount} Questions · ${exam.durationMinutes} Mins · ${exam.totalMarks} Total Marks · -${exam.negativeMarking} Negative Marking`}
                 </p>
                 {exam.startsAt && exam.endsAt && (
                   <p className="text-xs text-neutral-400">

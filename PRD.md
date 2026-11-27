@@ -36,7 +36,7 @@ v0.5 turns that prototype into a proper real-time proctoring subsystem: it verif
 - Automatic cheating verdicts or automatic exam termination.
 - Horizontal scaling, Redis, load balancing (v0.6).
 - Adversarial/tamper security programme (v0.7).
-- Adaptive testing and advanced analytics (v0.8).
+- Adaptive testing and advanced analytics are scoped in [the v0.8 specification](v0.8/spec.md).
 - LMS/SSO integrations and institutional reporting (v0.9).
 - Continuous full-length video recording of every candidate by default.
 

@@ -291,6 +291,7 @@ export async function runPilotSimulation(poolOverride?: Pool): Promise<PilotSimu
       });
     }
     const result = await submitExamAttempt(attempt.id, institutionId, s.id);
+    if (result.score === null || result.totalMarks === null) throw new Error('Expected a fixed-exam result.');
     console.log(`   [Aarav] Submitted cleanly. Score: ${result.score}/50 (${result.percentage}%) - PASS`);
     candidateResults.push({
       name: s.name,
@@ -321,6 +322,7 @@ export async function runPilotSimulation(poolOverride?: Pool): Promise<PilotSimu
       });
     }
     const result = await submitExamAttempt(attempt.id, institutionId, s.id);
+    if (result.score === null || result.totalMarks === null) throw new Error('Expected a fixed-exam result.');
     console.log(`   [Diya] Submitted. Score: ${result.score}/50 (${result.percentage}%) - PASS`);
     candidateResults.push({
       name: s.name,
@@ -385,6 +387,7 @@ export async function runPilotSimulation(poolOverride?: Pool): Promise<PilotSimu
     });
 
     const result = await submitExamAttempt(attempt.id, institutionId, s.id);
+    if (result.score === null || result.totalMarks === null) throw new Error('Expected a fixed-exam result.');
     console.log(`   [Rohan] Submitted. Score: ${result.score}/50 (${result.percentage}%) - PASS`);
     candidateResults.push({
       name: s.name,
@@ -425,6 +428,7 @@ export async function runPilotSimulation(poolOverride?: Pool): Promise<PilotSimu
 
     // Server-side auto-submit
     const result = await submitExamAttempt(attempt.id, institutionId);
+    if (result.score === null || result.totalMarks === null) throw new Error('Expected a fixed-exam result.');
     console.log(`   [Ananya] Auto-submitted. Score: ${result.score}/50 (${result.percentage}%) - FAIL (< 40%)`);
     candidateResults.push({
       name: s.name,
@@ -480,6 +484,7 @@ export async function runPilotSimulation(poolOverride?: Pool): Promise<PilotSimu
     }
 
     const result = await submitExamAttempt(attempt.id, institutionId, s.id);
+    if (result.score === null || result.totalMarks === null) throw new Error('Expected a fixed-exam result.');
     console.log(`   [Vikram] Submitted. Score: ${result.score}/50 (${result.percentage}%) - PASS`);
     candidateResults.push({
       name: s.name,

@@ -75,7 +75,11 @@ export default async function StudentResultsPage() {
                   </div>
 
                   <div className="flex items-center gap-6">
-                    {isSubmitted && item.score !== null ? (
+                    {isSubmitted && item.adaptive ? (
+                      <div className="text-right text-sm text-neutral-300">
+                        {item.adaptive.estimate ? `Ability ${item.adaptive.estimate.theta.toFixed(2)}` : 'Adaptive exam completed'}
+                      </div>
+                    ) : isSubmitted && item.score !== null ? (
                       <div className="text-right">
                         <div className="text-xl font-bold text-indigo-400">
                           {item.score} <span className="text-xs text-neutral-400">/ {item.totalMarks}</span>
@@ -94,7 +98,7 @@ export default async function StudentResultsPage() {
                           href={`/dashboard/student/cbt/${item.attemptId}/result`}
                           className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 transition"
                         >
-                          Scorecard & Review
+                          {item.adaptive ? 'View result' : 'Scorecard & Review'}
                         </Link>
                       ) : (
                         <Link

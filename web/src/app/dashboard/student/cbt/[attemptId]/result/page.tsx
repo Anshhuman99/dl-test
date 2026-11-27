@@ -15,12 +15,13 @@ export default async function StudentExamResultPage(props: {
   let review;
   try {
     result = await getAttemptResult(attemptId, auth.user.institutionId, auth.user.id);
-    review = await getStudentAttemptReview(attemptId, auth.user.institutionId, auth.user.id);
+    if (!result.adaptive) review = await getStudentAttemptReview(attemptId, auth.user.institutionId, auth.user.id);
   } catch {
     notFound();
   }
 
-  const isPassed = result.percentage >= 40;
+  const isPassed = (result.percentage ?? 0) >= 40;
+  const adaptive = result.adaptive;
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 flex flex-col font-sans">
@@ -39,8 +40,16 @@ export default async function StudentExamResultPage(props: {
             </p>
           </div>
 
-          {/* Score Circle Card */}
-          <div className="max-w-xs mx-auto rounded-2xl border border-neutral-800 bg-neutral-950 p-6 space-y-3">
+          {adaptive ? (
+            <div className="mx-auto max-w-sm space-y-2 rounded-xl border border-neutral-800 bg-neutral-950 p-5">
+              <h2 className="text-lg font-semibold">Estimated ability</h2>
+              <p className="text-neutral-300">Scale {adaptive.scale}</p>
+              {adaptive.estimate ? <>
+                <p className="text-4xl font-bold">{adaptive.estimate.theta.toFixed(2)}</p>
+                <p className="text-sm text-neutral-400">Posterior standard deviation {adaptive.estimate.standardError.toFixed(2)}</p>
+              </> : <p className="text-neutral-400">No ability estimate is available.</p>}
+            </div>
+          ) : <div className="max-w-xs mx-auto rounded-2xl border border-neutral-800 bg-neutral-950 p-6 space-y-3">
             <div className="text-xs uppercase font-semibold text-neutral-400">Score Obtained</div>
             <div className="text-5xl font-black tracking-tight text-white">
               {result.score} <span className="text-xl font-normal text-neutral-500">/ {result.totalMarks}</span>
@@ -57,7 +66,7 @@ export default async function StudentExamResultPage(props: {
                 Institutional Rank: <span className="text-neutral-200 font-semibold">#{review.rank}</span> of {review.totalCandidates} candidates
               </div>
             )}
-          </div>
+          </div>}
 
           {/* Metrics Breakdown Grid */}
           <div className="grid grid-cols-3 gap-4 max-w-md mx-auto text-center">
